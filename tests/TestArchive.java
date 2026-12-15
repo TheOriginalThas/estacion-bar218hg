@@ -361,6 +361,46 @@ public class TestArchive {
             traversalRejected = true;
         }
         check(traversalRejected, "copia con ruta ../ rechazada");
+        // ZIP manipulado: entrada no admitida con contenido grande se
+        // rechaza por nombre antes de descomprimir; manifiesto enorme y
+        // exceso de entradas tambien.
+        String[] evilNames = {"../fuera.bin", "estaciones/est_x/serie_99.bin"};
+        for (String evilName : evilNames) {
+            java.io.ByteArrayOutputStream eo = new java.io.ByteArrayOutputStream();
+            java.util.zip.ZipOutputStream ez = new java.util.zip.ZipOutputStream(eo);
+            ez.putNextEntry(new java.util.zip.ZipEntry("manifiesto.txt"));
+            ez.write("copia-archivo-bar218hg\n".getBytes("UTF-8"));
+            ez.closeEntry();
+            ez.putNextEntry(new java.util.zip.ZipEntry(evilName));
+            ez.write(new byte[1024 * 1024]);
+            ez.closeEntry(); ez.finish();
+            boolean rej = false;
+            try { ard.readBackup(new java.io.ByteArrayInputStream(eo.toByteArray())); }
+            catch (Exception e) { rej = true; }
+            check(rej, "zip manipulado rechazado: " + evilName);
+        }
+        java.io.ByteArrayOutputStream bigOut = new java.io.ByteArrayOutputStream();
+        java.util.zip.ZipOutputStream big = new java.util.zip.ZipOutputStream(bigOut);
+        big.putNextEntry(new java.util.zip.ZipEntry("manifiesto.txt"));
+        byte[] bigManifest = new byte[128 * 1024];
+        java.util.Arrays.fill(bigManifest, (byte) 'a');
+        big.write(bigManifest); big.closeEntry(); big.finish();
+        boolean bigRejected = false;
+        try { ard.readBackup(new java.io.ByteArrayInputStream(bigOut.toByteArray())); }
+        catch (Exception e) { bigRejected = true; }
+        check(bigRejected, "zip manipulado: manifiesto enorme rechazado");
+        java.io.ByteArrayOutputStream manyOut = new java.io.ByteArrayOutputStream();
+        java.util.zip.ZipOutputStream many = new java.util.zip.ZipOutputStream(manyOut);
+        for (int i = 0; i < 300; i++) {
+            many.putNextEntry(new java.util.zip.ZipEntry(
+                    "estaciones/est_" + i + "/serie_0.bin"));
+            many.write(new byte[]{1}); many.closeEntry();
+        }
+        many.finish();
+        boolean manyRejected = false;
+        try { ard.readBackup(new java.io.ByteArrayInputStream(manyOut.toByteArray())); }
+        catch (Exception e) { manyRejected = true; }
+        check(manyRejected, "zip manipulado: demasiadas entradas rechazado");
 
         // ---- v2.3: historico cruzando cambio de hora, cota de 1 h ----
         // Otono 2026-10-25: descarga antes (01:30 CEST), durante el
@@ -419,6 +459,11 @@ public class TestArchive {
                 .settingsDiffOutsideTime(before, afterBad);
         check(diff.length == 2 && diff[0] == 8 && diff[1] == 15,
                 "verificacion: detecta bytes cambiados fuera de la hora");
+        byte[] afterEstado = afterOk.clone();
+        afterEstado[0] = (byte) (afterEstado[0] ^ 0xFF);
+        check(es.bar218hg.estacion.Protocol
+                .settingsDiffOutsideTime(before, afterEstado).length == 0,
+                "verificacion: el byte 0 de estado cambia solo, sin aviso");
         check(es.bar218hg.estacion.Protocol
                 .settingsDiffOutsideTime(before, new byte[10]) == null,
                 "verificacion: trama de otra longitud no comparable");
