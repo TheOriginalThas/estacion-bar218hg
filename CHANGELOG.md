@@ -8,6 +8,21 @@ All notable changes to this project are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [3.25] - 2026-12-16
+
+### Cambiado / Changed
+
+- Importación de copias ZIP endurecida: el nombre de cada entrada se
+  valida antes de descomprimirla y hay límites por entrada, de número
+  de entradas, de estaciones y de muestras. / ZIP backup import
+  hardened: each entry name is validated before decompressing it, with
+  limits per entry and on entry, station and sample counts.
+- `build.sh` separa la contraseña del almacén y la de la clave, y
+  admite espacios en nombres de fichero. / `build.sh` separates the
+  keystore and key passwords and handles spaces in file names.
+- GitHub Actions fijadas a hashes SHA completos. / GitHub Actions
+  pinned to full SHA hashes.
+
 ## [3.24] - 2026-12-16
 
 ### Corregido / Fixed
@@ -17,6 +32,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   longer includes the station Bluetooth address in the connection log.
 - El código publicado declara la misma versión que la APK. / The
   published source now declares the same version as the APK.
+
+- La verificación del ajuste de hora ya no marca en rojo por el byte
+  de estado de la estación, que cambia por sí solo. / The clock-sync
+  verification no longer flags red because of the station status byte,
+  which changes by itself.
 
 ## [3.23] - 2026-12-16
 
