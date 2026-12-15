@@ -1,6 +1,6 @@
 # Estación BAR218HG
 
-[Descargar la APK / Download the APK: estacion-bar218hg-v3.23.apk](https://github.com/TheOriginalThas/estacion-bar218hg/releases/download/v3.23/estacion-bar218hg-v3.23.apk)
+**Descargar la APK / Download the APK:** [estacion-bar218hg-v3.24.apk](https://github.com/TheOriginalThas/estacion-bar218hg/releases/download/v3.24/estacion-bar218hg-v3.24.apk)
 
 Aplicación Android independiente y de código abierto para consultar una
 estación meteorológica **Oregon Scientific BAR218HG** por Bluetooth LE,

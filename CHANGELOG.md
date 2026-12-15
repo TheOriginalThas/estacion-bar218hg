@@ -8,6 +8,16 @@ All notable changes to this project are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [3.24] - 2026-12-16
+
+### Corregido / Fixed
+
+- El diagnóstico copiable ya no incluye la dirección Bluetooth de la
+  estación en el registro de conexión. / The copyable diagnostic no
+  longer includes the station Bluetooth address in the connection log.
+- El código publicado declara la misma versión que la APK. / The
+  published source now declares the same version as the APK.
+
 ## [3.23] - 2026-12-16
 
 ### Corregido / Fixed
