@@ -190,7 +190,8 @@ public final class Protocol {
     /** Hex para diagnostico segun la caracteristica: SETTINGS va
      *  siempre enmascarada; el resto, tal cual. */
     public static String hexDiagnostic(UUID uuid, byte[] b) {
-        return SETTINGS.equals(uuid) ? hexSettingsMasked(b) : hex(b);
+        return uuid != null && SETTINGS.equals(uuid)
+                ? hexSettingsMasked(b) : hex(b);
     }
 
     /** ¿La lista de servicios descubiertos incluye el servicio

@@ -1441,7 +1441,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
         buildEditorEntry(hist);
 
         // ---------- Pestana Ajustes ----------
-        TextView versionView = text("Versión 3.22", 16, true);
+        TextView versionView = text("Versión 3.23", 16, true);
         versionView.setTextColor(IconView.CORNFLOWER);
         versionView.setPadding(dp(2), dp(10), dp(2), dp(2));
         settings.addView(versionView);

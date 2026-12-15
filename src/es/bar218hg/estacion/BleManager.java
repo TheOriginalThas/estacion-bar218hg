@@ -643,7 +643,8 @@ public class BleManager {
                                 op.desc.getCharacteristic().getUuid())
                         + " props=" + op.desc.getCharacteristic().getProperties()
                         + " bytes=" + Protocol.hexDiagnostic(
-                                op.chr.getUuid(), op.value);
+                                op.desc.getCharacteristic().getUuid(),
+                                op.value);
                 started = gatt.writeDescriptor(op.desc, op.value)
                         == BluetoothGatt.GATT_SUCCESS;
             }
