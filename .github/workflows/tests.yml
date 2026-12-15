@@ -16,10 +16,21 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - uses: android-actions/setup-android@v3
+      # Sin android-actions/setup-android: su paquete por defecto «tools»
+      # ya no existe en el repositorio de Google y rompe el workflow.
+      # ubuntu-latest trae el SDK preinstalado; instalamos solo lo
+      # necesario con su sdkmanager.
+      # Without android-actions/setup-android: its default "tools"
+      # package no longer exists in Google's repository and breaks the
+      # workflow. ubuntu-latest ships the SDK preinstalled; we install
+      # only what is needed with its sdkmanager.
       - name: Instalar plataforma Android 35 / Install Android 35 platform
-        run: sdkmanager "platforms;android-35"
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          echo "SDK: $SDK"
+          yes | "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" "build-tools;35.0.0"
+          echo "ANDROID_JAR=$SDK/platforms/android-35/android.jar" >> "$GITHUB_ENV"
       - name: Compilar y ejecutar las 11 suites / Build and run all 11 test suites
-        env:
-          ANDROID_JAR: ${{ env.ANDROID_HOME }}/platforms/android-35/android.jar
         run: bash scripts/run-tests.sh
