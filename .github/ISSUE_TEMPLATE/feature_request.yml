@@ -1,0 +1,39 @@
+name: "Sugerencia / Feature request"
+description: "Propón una mejora o una función nueva / Suggest an improvement or a new feature"
+title: "[Sugerencia / Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## Antes de enviar / Before submitting
+
+        **No incluyas datos personales, direcciones MAC de tus dispositivos ni tu localización.**
+
+        **Do not include personal data, MAC addresses of your devices, or your location.**
+  - type: textarea
+    id: problem
+    attributes:
+      label: "¿Qué problema quieres resolver? / What problem do you want to solve?"
+      description: "Cuéntalo con tus palabras / Explain it in your own words"
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: "¿Qué propones? / What do you propose?"
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: "Alternativas que has probado (opcional) / Alternatives you have tried (optional)"
+    validations:
+      required: false
+  - type: input
+    id: app-version
+    attributes:
+      label: "Versión de la app (opcional) / App version (optional)"
+      placeholder: "3.21"
+    validations:
+      required: false

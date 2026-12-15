@@ -1,0 +1,62 @@
+name: "Problema o error / Bug report"
+description: "Algo no funciona como debería / Something is not working as expected"
+title: "[Error / Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## Antes de enviar / Before submitting
+
+        **No incluyas datos personales, direcciones MAC de tus dispositivos ni tu localización.** Describe solo el problema técnico.
+
+        **Do not include personal data, MAC addresses of your devices, or your location.** Describe only the technical problem.
+  - type: input
+    id: app-version
+    attributes:
+      label: "Versión de la app / App version"
+      description: "Se ve en Ajustes, por ejemplo 3.21 / Shown in Settings, e.g. 3.21"
+      placeholder: "3.21"
+    validations:
+      required: true
+  - type: input
+    id: phone-model
+    attributes:
+      label: "Modelo de móvil / Phone model"
+      placeholder: "Pixel 8, Galaxy A55…"
+    validations:
+      required: true
+  - type: input
+    id: android-version
+    attributes:
+      label: "Versión de Android / Android version"
+      placeholder: "Android 14, 15…"
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: "¿Qué pasó? / What happened?"
+      description: "Describe el problema / Describe the problem"
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: "¿Qué esperabas que pasara? / What did you expect to happen?"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: "Pasos para reproducirlo / Steps to reproduce"
+      description: "1. … 2. … 3. …"
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: "Diagnóstico (opcional) / Diagnostics (optional)"
+      description: "Si quieres, pega aquí el diagnóstico de Ajustes → Diagnóstico → «Copiar diagnóstico». Revisa antes que no contenga datos personales, MACs ni localización. / If you like, paste the diagnostics from Settings → Diagnostics → “Copy diagnostics”. Check first that it contains no personal data, MAC addresses, or location."
+    validations:
+      required: false
