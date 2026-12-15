@@ -70,7 +70,12 @@ public class Archive {
     public static final int NO_PRESSURE = 32767;
     public static final String UNKNOWN_STATION = "sin_identificar";
     private static final int FORMAT_V2 = 2;
-    private static final long MAX_IMPORT_BYTES = 256L * 1024 * 1024;
+    private static final long MAX_IMPORT_BYTES = 64L * 1024 * 1024;
+    private static final long MAX_IMPORT_ENTRY_BYTES = 16L * 1024 * 1024;
+    private static final long MAX_IMPORT_MANIFEST_BYTES = 64L * 1024;
+    private static final int MAX_IMPORT_ENTRIES = 256;
+    private static final int MAX_IMPORT_STATIONS = 32;
+    private static final int MAX_IMPORT_SAMPLES = 2000000;
 
     public static class Series {
         public long[] tMin = new long[0];
@@ -718,20 +723,62 @@ public class Archive {
         ZipInputStream zip = new ZipInputStream(in);
         ZipEntry entry;
         long total = 0;
+        int entries = 0;
         boolean sawManifest = false;
         byte[] buf = new byte[8192];
+        java.util.regex.Pattern seriesName = java.util.regex.Pattern
+                .compile("^estaciones/([a-z0-9_]{1,32})/serie_([0-9]{1,2})\\.bin$");
         while ((entry = zip.getNextEntry()) != null) {
+            if (++entries > MAX_IMPORT_ENTRIES) {
+                throw new Exception("la copia tiene demasiadas entradas");
+            }
             String name = entry.getName();
+            // Validar el nombre ANTES de descomprimir el contenido.
+            boolean isManifest = name.equals("manifiesto.txt");
+            java.util.regex.Matcher m = seriesName.matcher(name);
+            String station = null;
+            int series = -1;
+            if (isManifest) {
+                if (sawManifest) {
+                    throw new Exception("manifiesto repetido en la copia");
+                }
+            } else if (m.matches()) {
+                station = m.group(1);
+                series = Integer.parseInt(m.group(2));
+                if (series > SERIES_PRESSURE) {
+                    throw new Exception("serie fuera de rango en la copia: " + name);
+                }
+                Map<Integer, Series> existing = backup.data.get(station);
+                if (existing != null && existing.containsKey(series)) {
+                    throw new Exception("serie repetida en la copia: " + name);
+                }
+                if (existing == null
+                        && backup.data.size() >= MAX_IMPORT_STATIONS) {
+                    throw new Exception("la copia tiene demasiadas estaciones");
+                }
+            } else {
+                throw new Exception("entrada no admitida en la copia: " + name);
+            }
+            long entryLimit = isManifest ? MAX_IMPORT_MANIFEST_BYTES
+                    : MAX_IMPORT_ENTRY_BYTES;
+            if (entry.getSize() > entryLimit) {
+                throw new Exception("entrada demasiado grande en la copia: " + name);
+            }
             ByteArrayOutputStream data = new ByteArrayOutputStream();
+            long entryBytes = 0;
             int r;
             while ((r = zip.read(buf)) > 0) {
+                entryBytes += r;
                 total += r;
+                if (entryBytes > entryLimit) {
+                    throw new Exception("entrada demasiado grande en la copia: " + name);
+                }
                 if (total > MAX_IMPORT_BYTES) {
                     throw new Exception("la copia supera el tamano maximo admitido");
                 }
                 data.write(buf, 0, r);
             }
-            if (name.equals("manifiesto.txt")) {
+            if (isManifest) {
                 sawManifest = true;
                 String text = new String(data.toByteArray(), "UTF-8");
                 if (!text.startsWith("copia-archivo-bar218hg")) {
@@ -741,7 +788,7 @@ public class Archive {
                     if (line.startsWith("estacion ")) {
                         String rest = line.substring(9).trim();
                         int sp = rest.indexOf(' ');
-                        if (sp > 0) {
+                        if (sp > 0 && backup.names.size() < MAX_IMPORT_STATIONS) {
                             backup.names.put(sanitizeStation(rest.substring(0, sp)),
                                     rest.substring(sp + 1));
                         }
@@ -749,29 +796,18 @@ public class Archive {
                 }
                 continue;
             }
-            java.util.regex.Matcher m = java.util.regex.Pattern
-                    .compile("^estaciones/([a-z0-9_]{1,32})/serie_([0-9]{1,2})\\.bin$")
-                    .matcher(name);
-            if (!m.matches()) {
-                throw new Exception("entrada no admitida en la copia: " + name);
-            }
-            String station = m.group(1);
-            int series = Integer.parseInt(m.group(2));
-            if (series > SERIES_PRESSURE) {
-                throw new Exception("serie fuera de rango en la copia: " + name);
-            }
             Decoded d = decode(data.toByteArray(), series);
             if (!d.headerOk || d.discardedBytes > 0) {
                 throw new Exception("serie corrupta en la copia: " + name
                         + (d.problem != null ? " (" + d.problem + ")" : ""));
             }
+            if (backup.totalSamples + d.series.n > MAX_IMPORT_SAMPLES) {
+                throw new Exception("la copia tiene demasiadas muestras");
+            }
             Map<Integer, Series> bySeries = backup.data.get(station);
             if (bySeries == null) {
                 bySeries = new HashMap<Integer, Series>();
                 backup.data.put(station, bySeries);
-            }
-            if (bySeries.containsKey(series)) {
-                throw new Exception("serie repetida en la copia: " + name);
             }
             bySeries.put(series, d.series);
             backup.totalSamples += d.series.n;
