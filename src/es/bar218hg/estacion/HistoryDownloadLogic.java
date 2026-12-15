@@ -1,0 +1,54 @@
+package es.bar218hg.estacion;
+
+/**
+ * Decisiones puras de completitud/reintento de la descarga de
+ * historico (v3.11), sin Android para poder probarlas.
+ *
+ * Un fallo observado en una captura: Interior, Exterior,
+ * Dormitorio y presion se cortaban a la vez y solo entraba el tramo
+ * reciente (T/H desde ~17:00, presion desde antes, como corresponde
+ * a una trama de 8 h frente a una de 5 h). Eso es una descarga
+ * parcial dada por buena al vencer el timeout de inactividad, no
+ * cuatro sensores fallando a la vez ni la distancia borrando la
+ * memoria de la estacion: la distancia solo puede hacer que no
+ * lleguen tramas. Por tanto, incompleto nunca es exito: se reintenta
+ * conservando el acumulador (las secuencias ya recibidas se
+ * descartan como duplicadas y las que faltaban rellenan), y si aun
+ * asi no llega todo se avisa y no se desconecta por ahorro como si
+ * hubiera terminado bien.
+ */
+public final class HistoryDownloadLogic {
+    private HistoryDownloadLogic() {}
+
+    /** Intentos por canal antes de avisar de incompleto. */
+    public static final int MAX_ATTEMPTS = 3;
+
+    /** ¿Reintentar este canal conservando lo ya recibido? */
+    public static boolean shouldRetry(boolean complete, int attempt,
+                                      boolean connected) {
+        return !complete && connected && attempt < MAX_ATTEMPTS;
+    }
+
+    /** ¿Se puede desconectar por ahorro tras esta cola? */
+    public static boolean mayAutoDisconnect(boolean anyIncomplete,
+                                            boolean anyFailed) {
+        return !anyIncomplete && !anyFailed;
+    }
+
+    /** Resumen corto de completitud para pantalla/diagnostico. */
+    public static String completenessText(int thFrames, int thExpected,
+                                          int thReceivedHours,
+                                          int pressureFrames,
+                                          int pressureExpected,
+                                          int pressureReceivedHours,
+                                          boolean withPressure) {
+        String s = "T/H " + thFrames + "/" + thExpected + " tramas, "
+                + thReceivedHours + "/168 horas recibidas";
+        if (withPressure) {
+            s += "; presión " + pressureFrames + "/"
+                    + pressureExpected + " tramas, "
+                    + pressureReceivedHours + "/168 horas recibidas";
+        }
+        return s;
+    }
+}
