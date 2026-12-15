@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Icono v3.16 (Jesús: «algo más chulo, no tan minimalista»):
+     escena meteo completa — sol con rayos, nube con lluvia, consola
+     de la estación con gráfica azul aciano y termómetro — sobre el
+     azul noche de la app. Sin texto; legible a tamaño pequeño. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- fondo azul noche con halo aciano -->
+    <path android:fillColor="#0D1424"
+        android:pathData="M0,0h108v108h-108z"/>
+    <path android:fillColor="#1B2A4E"
+        android:pathData="M54,6 a48,48 0 1,0 0.1,0"/>
+    <path android:fillColor="#24365E"
+        android:pathData="M54,14 a40,40 0 1,0 0.1,0"/>
+    <!-- rayos del sol -->
+    <path android:strokeColor="#FFC107" android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:pathData="M80,8 v7 M95,15 l-5,5 M100,31 h-7 M65,15 l5,5"/>
+    <!-- sol -->
+    <path android:fillColor="#FFC107"
+        android:pathData="M80,18 a13,13 0 1,0 0.1,0"/>
+    <path android:fillColor="#FFD54F"
+        android:pathData="M76,22 a8,8 0 1,0 0.1,0"/>
+    <!-- nube -->
+    <path android:fillColor="#EEF4FF"
+        android:pathData="M24,52 a11,11 0 0,1 2,-21.8 a15,15 0 0,1 28,-4.6 a12,12 0 0,1 10,11.4 a10,10 0 0,1 -4,14.9 z"/>
+    <path android:fillColor="#C9D9F6"
+        android:pathData="M24,52 a11,11 0 0,1 1,-8.6 a15,15 0 0,0 35,3.6 a10,10 0 0,1 -4,5 z"/>
+    <!-- lluvia -->
+    <path android:strokeColor="#6495ED" android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:pathData="M32,57 l-2.5,5 M46,57 l-2.5,5 M60,57 l-2.5,5"/>
+    <!-- consola de la estación -->
+    <path android:fillColor="#1E2C48"
+        android:strokeColor="#6495ED" android:strokeWidth="3"
+        android:pathData="M20,72 a8,8 0 0,1 8,-8 h52 a8,8 0 0,1 8,8 v20 a8,8 0 0,1 -8,8 h-52 a8,8 0 0,1 -8,-8 z"/>
+    <!-- pantalla con gráfica -->
+    <path android:fillColor="#0D1424"
+        android:pathData="M27,78 a4,4 0 0,1 4,-4 h34 a4,4 0 0,1 4,4 v8 a4,4 0 0,1 -4,4 h-34 a4,4 0 0,1 -4,-4 z"/>
+    <path android:strokeColor="#6495ED" android:strokeWidth="3.5"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M30,87 l8,-6 l7,4 l8,-7 l8,5 l5,-3"/>
+    <path android:fillColor="#FF7070"
+        android:pathData="M53,78 a2.6,2.6 0 1,0 0.1,0"/>
+    <!-- botones de la consola -->
+    <path android:fillColor="#6495ED"
+        android:pathData="M32,95 a2.4,2.4 0 1,0 0.1,0 M42,95 a2.4,2.4 0 1,0 0.1,0 M52,95 a2.4,2.4 0 1,0 0.1,0"/>
+    <!-- termómetro a la derecha de la consola -->
+    <path android:fillColor="#EEF4FF"
+        android:pathData="M78,64 a4.5,4.5 0 0,1 9,0 v18 a8,8 0 1,1 -9,0 z"/>
+    <path android:fillColor="#E53935"
+        android:pathData="M82.5,82 a5,5 0 1,0 0.1,0 M81.2,70 h2.6 v12 h-2.6 z"/>
+</vector>
