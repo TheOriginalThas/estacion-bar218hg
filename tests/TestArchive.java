@@ -1,0 +1,428 @@
+import es.bar218hg.estacion.Archive;
+import java.io.File;
+import java.time.*;
+import java.util.Random;
+
+public class TestArchive {
+    static void deleteTree(File f) {
+        if (f == null || !f.exists()) return;
+        File[] kids = f.listFiles();
+        if (kids != null) for (File k : kids) deleteTree(k);
+        f.delete();
+    }
+    static void check(boolean c, String msg) {
+        if (!c) throw new AssertionError(msg);
+        System.out.println("OK " + msg);
+    }
+    public static void main(String[] args) throws Exception {
+        File dir = new File(args[0]);
+        dir.mkdirs();
+        for (File f : dir.listFiles()) f.delete();
+        Archive ar = new Archive(dir);
+        long t0 = Instant.parse("2026-12-13T10:00:00Z").getEpochSecond() / 60;
+
+        // v3.2: no hay via de guardado en vivo; lo instantaneo no se
+        // archiva. Las muestras por minuto de versiones anteriores
+        // ya guardadas se conservan tal cual (se siembran aqui como
+        // archivo heredado, flag en_vivo, sin borrar nada al subir).
+        boolean hayAddLive = true;
+        try {
+            Archive.class.getMethod("addLive", int.class, long.class,
+                    int.class, int.class);
+        } catch (NoSuchMethodException e) {
+            hayAddLive = false;
+        }
+        check(!hayAddLive, "v3.2: Archive ya no ofrece guardado en vivo");
+        ar.merge(0, new long[]{t0, t0 + 1, t0 + 181},
+                new int[]{211, 212, 190}, new int[]{46, 46, 50},
+                false, false);
+        ar.flush(); // no-op desde v3.2: una sesion en vivo no anade nada
+        Archive.Series s = ar.load(0);
+        check(s.n == 3, "heredado: 3 muestras por minuto conservadas");
+        check(s.a[0] == 211 && s.b[0] == 46, "heredado: valores intactos");
+        check(s.tMin[2] - s.tMin[1] == 180, "hueco de 180 min conservado");
+
+        // Fusion de historico con solape: no duplica, completa centinelas
+        long[] ht = {t0 - 120, t0 - 60, t0, t0 + 60};
+        int[] ha = {200, Archive.NO_TEMP, 999, 205};
+        int[] hb = {40, 41, 99, Archive.NO_HUM};
+        int added = ar.merge(0, ht, ha, hb, true, false);
+        s = ar.load(0);
+        check(added == 3 && s.n == 6, "fusion: 3 nuevas, total 6, sin duplicados");
+        check(s.a[2] == 211, "solape: gana el dato ya guardado");
+        // Segunda fusion identica: nada nuevo
+        added = ar.merge(0, ht, ha, hb, true, false);
+        check(added == 0 && ar.load(0).n == 6, "refusionar el mismo historico no duplica");
+
+        // Persistencia: releer de disco
+        Archive ar2 = new Archive(dir);
+        Archive.Series s2 = ar2.load(0);
+        check(s2.n == 6 && s2.tMin[0] == t0 - 120 && s2.a[5] == 190,
+                "relectura de disco correcta");
+
+        // Cambio de hora otono Europa/Madrid 2026-10-25: 03:00 -> 02:00
+        ZoneId mad = ZoneId.of("Europe/Paris");
+        long dl = ZonedDateTime.of(2026, 10, 25, 12, 37, 0, 0, mad)
+                .toInstant().toEpochMilli();
+        long[] mins = Archive.historyEpochMinutes(dl, mad, 168);
+        boolean unique = true, hourly = true;
+        for (int i = 1; i < 168; i++) {
+            if (mins[i] <= mins[i - 1]) unique = false;
+            if (mins[i] - mins[i - 1] != 60) hourly = false;
+        }
+        check(unique && hourly, "otono: 168 epoch horarios unicos y crecientes");
+        int dosVeces = 0;
+        for (long m : mins) {
+            LocalDateTime l = LocalDateTime.ofInstant(
+                    Instant.ofEpochSecond(m * 60), mad);
+            if (l.getDayOfMonth() == 25 && l.getHour() == 2) dosVeces++;
+        }
+        check(dosVeces == 2, "otono: la hora local 02:00 aparece dos veces, sin colision");
+        // Fusionar ese historico dos veces no corrompe
+        int[] va = new int[168], vb = new int[168];
+        for (int i = 0; i < 168; i++) { va[i] = 150 + i % 50; vb[i] = 50; }
+        ar.merge(1, mins, va, vb, true, false);
+        int again = ar.merge(1, mins, va, vb, true, false);
+        check(again == 0 && ar.load(1).n == 168, "historico con cambio de hora refusionado sin duplicar");
+
+        // Primavera 2027-03-28: 02:00 -> 03:00, la hora inexistente no aparece
+        long dl2 = ZonedDateTime.of(2027, 3, 28, 12, 10, 0, 0, mad)
+                .toInstant().toEpochMilli();
+        long[] mins2 = Archive.historyEpochMinutes(dl2, mad, 168);
+        boolean ok = true;
+        for (int i = 1; i < 168; i++) if (mins2[i] - mins2[i - 1] != 60) ok = false;
+        check(ok, "primavera: epoch horarios regulares, sin hora fantasma");
+
+        // Tamano formato: un ano cada minuto (archivo heredado), paseo realista
+        Archive ar3 = new Archive(dir);
+        int year = 365 * 24 * 60;
+        long[] yt = new long[year]; int[] ya = new int[year]; int[] yb = new int[year];
+        Random rnd = new Random(42);
+        int temp = 200, hum = 50;
+        for (int i = 0; i < year; i++) {
+            temp += rnd.nextInt(3) - 1;
+            if (temp < 50) temp = 50; if (temp > 350) temp = 350;
+            hum += rnd.nextInt(3) - 1;
+            if (hum < 20) hum = 20; if (hum > 95) hum = 95;
+            yt[i] = t0 + i; ya[i] = temp; yb[i] = hum;
+        }
+        ar3.merge(2, yt, ya, yb, false, false);
+        long bytes = new File(dir, "estaciones/sin_identificar/serie_2.bin").length();
+        System.out.println("Ano heredado 1/min una serie: " + bytes + " bytes ("
+                + String.format("%.2f", bytes / 1048576.0) + " MiB), "
+                + String.format("%.2f", (double) bytes / year) + " bytes/muestra");
+        check(bytes < 2300000, "ano heredado por serie con CRC < 2,3 MB");
+
+        // Ano solo historico horario
+        int yh = 365 * 24;
+        long[] ht2 = new long[yh]; int[] ha2 = new int[yh]; int[] hb2 = new int[yh];
+        for (int i = 0; i < yh; i++) { ht2[i] = t0 + i * 60L; ha2[i] = 200; hb2[i] = 50; }
+        ar3.merge(3, ht2, ha2, hb2, true, false);
+        long hb3 = new File(dir, "estaciones/sin_identificar/serie_3.bin").length();
+        System.out.println("Ano historico horario una serie: " + hb3 + " bytes");
+        check(hb3 < 40000, "ano horario por serie con CRC < 40 KB");
+
+        // ---- v2.1: historico cruzando medianoche ----
+        // Descarga de madrugada 00:30: pos 167 = hoy 00:00, 166 = ayer 23:00
+        long dlMadrugada = ZonedDateTime.of(2026, 12, 14, 0, 30, 0, 0, mad)
+                .toInstant().toEpochMilli();
+        long[] mm = Archive.historyEpochMinutes(dlMadrugada, mad, 168);
+        LocalDateTime p167 = LocalDateTime.ofInstant(
+                Instant.ofEpochSecond(mm[167] * 60), mad);
+        LocalDateTime p166 = LocalDateTime.ofInstant(
+                Instant.ofEpochSecond(mm[166] * 60), mad);
+        check(p167.equals(LocalDateTime.of(2026, 12, 14, 0, 0)),
+                "madrugada 00:30: posicion 167 = hoy 00:00");
+        check(p166.equals(LocalDateTime.of(2026, 12, 13, 23, 0)),
+                "madrugada 00:30: posicion 166 = ayer 23:00, sin salto de dia");
+        // Descarga justo tras medianoche 00:00:30
+        long dlJusto = ZonedDateTime.of(2026, 12, 14, 0, 0, 30, 0, mad)
+                .toInstant().toEpochMilli();
+        check(Archive.historyEpochMinutes(dlJusto, mad, 168)[167] == mm[167],
+                "00:00:30 ancla igual que 00:30");
+        // Descarga a las 23:59: pos 167 = hoy 23:00
+        long dlNoche = ZonedDateTime.of(2026, 12, 13, 23, 59, 0, 0, mad)
+                .toInstant().toEpochMilli();
+        LocalDateTime n167 = LocalDateTime.ofInstant(Instant.ofEpochSecond(
+                Archive.historyEpochMinutes(dlNoche, mad, 168)[167] * 60), mad);
+        check(n167.equals(LocalDateTime.of(2026, 12, 13, 23, 0)),
+                "23:59: posicion 167 = hoy 23:00");
+        // Hora repetida de otono, SEGUNDO paso: 2026-10-25 02:30 CET
+        // (01:30 UTC). El anclaje debe ser 02:00 CET = 01:00 UTC, no el
+        // primer paso CEST (00:00 UTC): ese era el bug de atZone().
+        long dlSegundoPaso = Instant.parse("2026-10-25T01:30:00Z").toEpochMilli();
+        long[] sp = Archive.historyEpochMinutes(dlSegundoPaso, mad, 168);
+        check(sp[167] == Instant.parse("2026-10-25T01:00:00Z").getEpochSecond() / 60,
+                "otono segundo paso 02:30 CET: ancla en 01:00 UTC, no una hora antes");
+        check(sp[166] == Instant.parse("2026-10-25T00:00:00Z").getEpochSecond() / 60,
+                "otono segundo paso: posicion 166 = primer 02:00 CEST");
+        // Primer paso: 02:30 CEST = 00:30 UTC -> ancla 00:00 UTC
+        long dlPrimerPaso = Instant.parse("2026-10-25T00:30:00Z").toEpochMilli();
+        check(Archive.historyEpochMinutes(dlPrimerPaso, mad, 168)[167]
+                == Instant.parse("2026-10-25T00:00:00Z").getEpochSecond() / 60,
+                "otono primer paso 02:30 CEST: ancla en 00:00 UTC");
+        // Reloj de la estacion adelantado/atrasado respecto al movil:
+        // sin leer su hora no se puede detectar; el desplazamiento es el
+        // desfase redondeado a la hora en curso, nunca un dia entero.
+        // Estacion 00:10, movil 23:50 del dia anterior: ancla movil 23:00,
+        // una hora por detras de la hora en curso de la estacion.
+        long dlMovil2350 = ZonedDateTime.of(2026, 12, 13, 23, 50, 0, 0, mad)
+                .toInstant().toEpochMilli();
+        long anclaMovil = Archive.historyEpochMinutes(dlMovil2350, mad, 168)[167];
+        long horaEstacion = ZonedDateTime.of(2026, 12, 14, 0, 0, 0, 0, mad)
+                .toEpochSecond() / 60;
+        check(horaEstacion - anclaMovil == 60,
+                "estacion adelantada cruzando medianoche: desfase de 1 h, no de un dia");
+        // Estacion 23:50, movil 00:10: ancla una hora por delante.
+        long dlMovil0010 = ZonedDateTime.of(2026, 12, 14, 0, 10, 0, 0, mad)
+                .toInstant().toEpochMilli();
+        long anclaMovil2 = Archive.historyEpochMinutes(dlMovil0010, mad, 168)[167];
+        long horaEstacion2 = ZonedDateTime.of(2026, 12, 13, 23, 0, 0, 0, mad)
+                .toEpochSecond() / 60;
+        check(anclaMovil2 - horaEstacion2 == 60,
+                "estacion atrasada cruzando medianoche: desfase de 1 h, no de un dia");
+
+        // ---- v2.1: trama SETTINGS preservando configuracion ----
+        java.util.Calendar cal = java.util.Calendar.getInstance(
+                java.util.TimeZone.getTimeZone("Europe/Paris"));
+        cal.set(2026, 11, 13, 12, 34, 56);
+        byte[] leida = new byte[20];
+        for (int i = 0; i < 20; i++) leida[i] = (byte) (0xA0 + i);
+        byte[] escrita = es.bar218hg.estacion.Protocol
+                .buildSettingsFrame(leida, cal);
+        check(escrita[1] == 26 && escrita[2] == 12 && escrita[3] == 13
+                && escrita[4] == 12 && escrita[5] == 34 && escrita[6] == 56,
+                "settings: fecha/hora sustituida en bytes 1-6");
+        boolean preservado = escrita[0] == leida[0];
+        for (int i = 7; i < 20; i++) if (escrita[i] != leida[i]) preservado = false;
+        check(preservado, "settings: resto de bytes preservado tal cual");
+        check(leida[1] == (byte) 0xA1, "settings: la trama leida no se muta");
+        byte[] ceros = es.bar218hg.estacion.Protocol
+                .buildSettingsFrame(null, cal);
+        boolean restoCero = ceros[0] == 0;
+        for (int i = 7; i < 20; i++) if (ceros[i] != 0) restoCero = false;
+        check(restoCero && ceros[4] == 12,
+                "settings sin base: resto a cero (solo tras confirmacion)");
+        byte[] corta = es.bar218hg.estacion.Protocol
+                .buildSettingsFrame(new byte[8], cal);
+        check(corta.length == 20 && corta[7] == 0,
+                "settings con base de otra longitud: no se reutiliza");
+
+        // ---- v2.1: exportacion CSV ----
+        java.io.ByteArrayOutputStream csvOut = new java.io.ByteArrayOutputStream();
+        int rows = ar.exportCsv(csvOut, mad, null, null);
+        String csv = new String(csvOut.toByteArray(), "UTF-8");
+        check(csv.startsWith("estacion,fecha_utc,fecha_local,serie,"),
+                "csv: cabecera correcta");
+        check(rows == ar.totalSamples() && rows > 0,
+                "csv: una fila por muestra (" + rows + ")");
+        check(csv.contains(",interior,") && csv.contains("historico"),
+                "csv: series y origen presentes");
+
+        // ---- v2.3: separacion por estacion ----
+        File dirB = new File(args[0] + "-b");
+        dirB.mkdirs();
+        for (File f : dirB.listFiles()) deleteTree(f);
+        Archive arb = new Archive(dirB);
+        arb.setCurrentStation("est_aaaaaaaaaaaaaaaa");
+        arb.merge(0, new long[]{t0, t0 + 60}, new int[]{200, 201},
+                new int[]{40, 41}, true, false);
+        arb.setCurrentStation("est_bbbbbbbbbbbbbbbb");
+        arb.merge(0, new long[]{t0, t0 + 60}, new int[]{300, 301},
+                new int[]{60, 61}, true, false);
+        check(arb.load("est_aaaaaaaaaaaaaaaa", 0).n == 2
+                && arb.load("est_aaaaaaaaaaaaaaaa", 0).a[0] == 200,
+                "dos estaciones: serie de la primera intacta");
+        check(arb.load("est_bbbbbbbbbbbbbbbb", 0).n == 2
+                && arb.load("est_bbbbbbbbbbbbbbbb", 0).a[0] == 300,
+                "dos estaciones: mismo canal, datos separados");
+        check(arb.stations().size() == 2, "dos estaciones listadas");
+        // Migracion legacy a sin_identificar
+        File dirC = new File(args[0] + "-c");
+        dirC.mkdirs();
+        for (File f : dirC.listFiles()) deleteTree(f);
+        Archive arc0 = new Archive(dirC);
+        arc0.merge(0, new long[]{t0, t0 + 60}, new int[]{210, 211},
+                new int[]{45, 46}, true, false);
+        // Simular v2.2: mover la serie a la raiz
+        File legacy = new File(dirC, "serie_0.bin");
+        new File(dirC, "estaciones/sin_identificar/serie_0.bin")
+                .renameTo(legacy);
+        deleteTree(new File(dirC, "estaciones"));
+        Archive arc = new Archive(dirC);
+        int moved = arc.migrateLegacy(Archive.UNKNOWN_STATION);
+        check(moved == 1 && arc.load(Archive.UNKNOWN_STATION, 0).n == 2
+                && !legacy.exists(),
+                "migracion legacy a sin_identificar sin perder datos");
+
+        // ---- v2.3: corte a mitad de escritura y cola corrupta ----
+        File serieB = new File(dirB,
+                "estaciones/est_aaaaaaaaaaaaaaaa/serie_0.bin");
+        byte[] intact = java.nio.file.Files.readAllBytes(serieB.toPath());
+        // Corte: anadir medio registro
+        java.io.FileOutputStream fos = new java.io.FileOutputStream(serieB, true);
+        fos.write(new byte[]{(byte) 0x82, 0x01});
+        fos.close();
+        Archive arb2 = new Archive(dirB);
+        Archive.Series rec = arb2.load("est_aaaaaaaaaaaaaaaa", 0);
+        check(rec.n == 2 && rec.a[1] == 201,
+                "corte a mitad: se conservan las muestras validas");
+        check(!arb2.integrityReport().isEmpty(),
+                "corte a mitad: queda constancia en integridad");
+        check(java.nio.file.Files.readAllBytes(serieB.toPath()).length
+                == intact.length,
+                "corte a mitad: fichero reparado al prefijo valido");
+        // Cola corrupta: voltear un byte del ultimo registro
+        byte[] corrupted = intact.clone();
+        corrupted[corrupted.length - 2] ^= 0x40;
+        java.nio.file.Files.write(serieB.toPath(), corrupted);
+        Archive arb3 = new Archive(dirB);
+        Archive.Series rec3 = arb3.load("est_aaaaaaaaaaaaaaaa", 0);
+        check(rec3.n == 1 && rec3.a[0] == 200,
+                "cola corrupta: CRC descarta el registro danado, conserva el resto");
+        // Cabecera invalida: se aparta, no se borra
+        java.nio.file.Files.write(serieB.toPath(), "basura".getBytes("UTF-8"));
+        Archive arb4 = new Archive(dirB);
+        check(arb4.load("est_aaaaaaaaaaaaaaaa", 0).n == 0,
+                "cabecera invalida: serie vacia");
+        boolean aside = false;
+        for (File f : serieB.getParentFile().listFiles()) {
+            if (f.getName().contains(".corrupto-")) aside = true;
+        }
+        check(aside, "cabecera invalida: fichero apartado, no borrado");
+        // Temporal huerfano valido sin principal: se adopta
+        arb4.setCurrentStation("est_aaaaaaaaaaaaaaaa");
+        arb4.merge(0, new long[]{t0 + 600, t0 + 660},
+                new int[]{220, 221}, new int[]{50, 51}, true, false);
+        File tmpFile = new File(serieB.getParentFile(), "serie_0.bin.tmp");
+        serieB.renameTo(tmpFile);
+        Archive arb5 = new Archive(dirB);
+        check(arb5.load("est_aaaaaaaaaaaaaaaa", 0).n == 2,
+                "temporal de escritura interrumpida adoptado si es valido");
+
+        // ---- v2.3: copia completa exportar/importar ----
+        java.io.ByteArrayOutputStream backupOut = new java.io.ByteArrayOutputStream();
+        java.util.Map<String, String> names = new java.util.HashMap<String, String>();
+        names.put("est_aaaaaaaaaaaaaaaa", "Casa");
+        int seriesCount = arb5.exportBackup(backupOut, names);
+        check(seriesCount >= 2, "copia: exporta las series de ambas estaciones");
+        File dirD = new File(args[0] + "-d");
+        dirD.mkdirs();
+        for (File f : dirD.listFiles()) deleteTree(f);
+        Archive ard = new Archive(dirD);
+        Archive.Backup backup = ard.readBackup(
+                new java.io.ByteArrayInputStream(backupOut.toByteArray()));
+        check(backup.totalSamples == arb5.totalSamples()
+                && "Casa".equals(backup.names.get("est_aaaaaaaaaaaaaaaa")),
+                "copia: se lee y valida con nombres y muestras");
+        int addedMerge = ard.importBackupMerge(backup);
+        check(addedMerge == backup.totalSamples
+                && ard.load("est_bbbbbbbbbbbbbbbb", 0).a[0] == 300,
+                "copia: fusion en archivo vacio restaura todo separado");
+        int addedAgain = ard.importBackupMerge(ard.readBackup(
+                new java.io.ByteArrayInputStream(backupOut.toByteArray())));
+        check(addedAgain == 0, "copia: refusionar no duplica");
+        // Sustituir: aparta el anterior
+        ard.setCurrentStation("est_cccccccccccccccc");
+        ard.merge(0, new long[]{t0, t0 + 60}, new int[]{100, 101},
+                new int[]{10, 11}, true, false);
+        String asideName = ard.importBackupReplace(ard.readBackup(
+                new java.io.ByteArrayInputStream(backupOut.toByteArray())));
+        check(ard.load("est_cccccccccccccccc", 0).n == 0
+                && ard.load("est_aaaaaaaaaaaaaaaa", 0).n == 2
+                && new File(dirD, asideName).exists(),
+                "copia: sustituir aparta el archivo anterior y pone la copia");
+        // Copia invalida: no toca nada
+        boolean rejected = false;
+        try {
+            ard.readBackup(new java.io.ByteArrayInputStream(
+                    "no es un zip".getBytes("UTF-8")));
+        } catch (Exception e) {
+            rejected = true;
+        }
+        check(rejected && ard.load("est_aaaaaaaaaaaaaaaa", 0).n == 2,
+                "copia invalida rechazada sin tocar el archivo");
+        // Ruta con traversal en el zip: rechazada
+        java.io.ByteArrayOutputStream evilOut = new java.io.ByteArrayOutputStream();
+        java.util.zip.ZipOutputStream evil =
+                new java.util.zip.ZipOutputStream(evilOut);
+        evil.putNextEntry(new java.util.zip.ZipEntry("manifiesto.txt"));
+        evil.write("copia-archivo-bar218hg\nversion=1\n".getBytes("UTF-8"));
+        evil.closeEntry();
+        evil.putNextEntry(new java.util.zip.ZipEntry(
+                "estaciones/../../serie_0.bin"));
+        evil.write(new byte[]{1, 2, 3});
+        evil.closeEntry();
+        evil.finish();
+        boolean traversalRejected = false;
+        try {
+            ard.readBackup(new java.io.ByteArrayInputStream(evilOut.toByteArray()));
+        } catch (Exception e) {
+            traversalRejected = true;
+        }
+        check(traversalRejected, "copia con ruta ../ rechazada");
+
+        // ---- v2.3: historico cruzando cambio de hora, cota de 1 h ----
+        // Otono 2026-10-25: descarga antes (01:30 CEST), durante el
+        // primer paso (02:30 CEST), segundo paso (02:30 CET) y despues
+        // (12:00 CET). En todos, ancla = hora local en curso y paso 60.
+        String[] instants = {"2026-10-24T23:30:00Z", "2026-10-25T00:30:00Z",
+                "2026-10-25T01:30:00Z", "2026-10-25T11:00:00Z",
+                "2027-03-28T00:30:00Z", "2027-03-28T01:30:00Z",
+                "2027-03-28T10:00:00Z"};
+        for (String iso : instants) {
+            long dlMs = Instant.parse(iso).toEpochMilli();
+            long[] hh = Archive.historyEpochMinutes(dlMs, mad, 168);
+            boolean stepOk = true;
+            for (int i = 1; i < 168; i++) {
+                if (hh[i] - hh[i - 1] != 60) stepOk = false;
+            }
+            ZonedDateTime anchor = ZonedDateTime.ofInstant(
+                    Instant.ofEpochSecond(hh[167] * 60), mad);
+            ZonedDateTime nowLocal = ZonedDateTime.ofInstant(
+                    Instant.ofEpochMilli(dlMs), mad);
+            check(stepOk && anchor.getHour() == nowLocal.getHour()
+                    && anchor.getDayOfMonth() == nowLocal.getDayOfMonth(),
+                    "cambio de hora " + iso + ": ancla en la hora local en curso, paso real de 60 min");
+        }
+        // Modelo alternativo (firmware indexa por hora de reloj): la
+        // diferencia maxima frente a nuestro mapeo es 1 hora y solo
+        // antes del cambio. Se comprueba la cota en otono y primavera.
+        for (String iso : new String[]{"2026-10-25T11:00:00Z",
+                "2027-03-28T10:00:00Z"}) {
+            long dlMs = Instant.parse(iso).toEpochMilli();
+            long[] hh = Archive.historyEpochMinutes(dlMs, mad, 168);
+            LocalDateTime anchorLocal = LocalDateTime.ofInstant(
+                    Instant.ofEpochSecond(hh[167] * 60), mad);
+            long maxDiff = 0;
+            for (int i = 0; i < 168; i++) {
+                LocalDateTime label = anchorLocal.minusHours(167 - i);
+                long labelEpoch = label.atZone(mad).toEpochSecond() / 60;
+                maxDiff = Math.max(maxDiff, Math.abs(labelEpoch - hh[i]));
+            }
+            check(maxDiff <= 60,
+                    "cota cambio de hora " + iso + ": maximo 1 h frente al modelo por hora de reloj");
+        }
+
+        // ---- v2.3: verificacion de settings tras sincronizar ----
+        byte[] before = new byte[20];
+        for (int i = 0; i < 20; i++) before[i] = (byte) (0x50 + i);
+        byte[] afterOk = es.bar218hg.estacion.Protocol
+                .buildSettingsFrame(before, cal);
+        check(es.bar218hg.estacion.Protocol
+                .settingsDiffOutsideTime(before, afterOk).length == 0,
+                "verificacion: solo cambia la hora, resto intacto");
+        byte[] afterBad = afterOk.clone();
+        afterBad[8] = 0;
+        afterBad[15] = 0;
+        int[] diff = es.bar218hg.estacion.Protocol
+                .settingsDiffOutsideTime(before, afterBad);
+        check(diff.length == 2 && diff[0] == 8 && diff[1] == 15,
+                "verificacion: detecta bytes cambiados fuera de la hora");
+        check(es.bar218hg.estacion.Protocol
+                .settingsDiffOutsideTime(before, new byte[10]) == null,
+                "verificacion: trama de otra longitud no comparable");
+
+        System.out.println("TODOS LOS TESTS OK");
+    }
+}
