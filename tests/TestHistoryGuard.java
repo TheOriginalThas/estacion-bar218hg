@@ -58,6 +58,16 @@ public class TestHistoryGuard {
         check(es.bar218hg.estacion.Protocol.hexDiagnostic(null,
                 new byte[]{1, 0}).equals("01 00"),
                 "hexDiagnostic sin uuid no lanza NPE (CCCD)");
+        // Regresion v3.24: la direccion Bluetooth nunca sale en claro
+        // en registro ni diagnostico copiable.
+        String maskedAddr = es.bar218hg.estacion.Protocol.maskedAddress(
+                "AA:BB:CC:DD:EE:FF");
+        check(!maskedAddr.contains("AA") && !maskedAddr.contains("FF")
+                && maskedAddr.contains("XX"),
+                "direccion Bluetooth enmascarada: " + maskedAddr);
+        check(es.bar218hg.estacion.Protocol.maskedAddress(null)
+                .contains("sin direccion"),
+                "direccion nula sin NPE");
         // Validacion de estacion por servicio propietario (v3.22).
         java.util.List<java.util.UUID> withStation =
                 java.util.Arrays.asList(
