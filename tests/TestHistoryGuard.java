@@ -52,6 +52,12 @@ public class TestHistoryGuard {
                 "hexDiagnostic no toca otras caracteristicas");
         check(sf[8] == (byte) 0xA8 && sf[11] == (byte) 0xAB,
                 "la trama real no se modifica al enmascarar");
+        // Regresion v3.22->v3.23: el detalle de una operacion de
+        // descriptor CCCD no tiene caracteristica en op.chr; el hex de
+        // diagnostico no debe lanzar NPE ni impedir la suscripcion.
+        check(es.bar218hg.estacion.Protocol.hexDiagnostic(null,
+                new byte[]{1, 0}).equals("01 00"),
+                "hexDiagnostic sin uuid no lanza NPE (CCCD)");
         // Validacion de estacion por servicio propietario (v3.22).
         java.util.List<java.util.UUID> withStation =
                 java.util.Arrays.asList(
