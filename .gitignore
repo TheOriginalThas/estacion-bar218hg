@@ -1,0 +1,24 @@
+# Compilación
+build/
+*.class
+*.dex
+*.apk
+*.aab
+*.idsig
+
+# Claves y secretos: nunca al repositorio
+*.p12
+*.jks
+*.keystore
+*.pem
+*.key
+signing.*
+*password*
+*.pass
+.env
+local.properties
+
+# IDE / sistema
+.idea/
+*.iml
+.DS_Store
