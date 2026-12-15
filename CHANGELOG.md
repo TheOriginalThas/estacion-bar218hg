@@ -1,0 +1,59 @@
+# Registro de cambios / Changelog
+
+Todos los cambios destacables de este proyecto se documentan en este
+fichero. El formato sigue [Keep a Changelog](https://keepachangelog.com/es/1.1.0/)
+y el proyecto usa [versionado semántico](https://semver.org/lang/es/).
+
+All notable changes to this project are documented in this file. The
+format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
+and this project adheres to [Semantic Versioning](https://semver.org/).
+
+## [3.23] - 2026-12-16
+
+### Corregido / Fixed
+
+- Regresión de la v3.22 que impedía recibir datos en vivo: la app
+  conectaba con la estación pero ninguna notificación Bluetooth quedaba
+  activa. / Regression in v3.22 that prevented receiving live data: the
+  app connected to the station but no Bluetooth notification was ever
+  enabled.
+
+## [3.22] - 2026-12-15
+
+### Añadido / Added
+
+- Integración continua con GitHub Actions: las 11 suites de pruebas se
+  compilan y ejecutan en cada cambio. / Continuous integration with
+  GitHub Actions: all 11 test suites are built and run on every change.
+- Formularios bilingües para reportar problemas y sugerir mejoras en
+  Issues. / Bilingual issue forms for bug reports and feature requests.
+
+### Cambiado / Changed
+
+- El diagnóstico copiable ya no incluye las coordenadas de la estación
+  ni su dirección Bluetooth. / The copyable diagnostic no longer
+  includes the station coordinates or its Bluetooth address.
+- Un dispositivo solo se guarda como estación conocida tras confirmar
+  que expone el servicio de la BAR218HG. / A device is only stored as
+  the known station after confirming it exposes the BAR218HG service.
+- «Mantener conectado» explica su límite: si Android cierra la app en
+  segundo plano, la conexión se pierde hasta reabrirla. / "Keep
+  connected" now explains its limit: if Android closes the app in the
+  background, the connection is lost until it is reopened.
+
+### Corregido / Fixed
+
+- Una suite de pruebas no compilaba tal como estaba publicada. / One
+  test suite did not compile as published.
+
+## [3.21] - 2026-12-15
+
+### Añadido / Added
+
+- Primera publicación del proyecto: app Android independiente y sin
+  Internet para la estación Oregon Scientific BAR218HG, con datos en
+  vivo, histórico local permanente, previsión de 12 horas y gráficos.
+  La interfaz de la app está en español. / First release of the project:
+  independent, offline Android app for the Oregon Scientific BAR218HG
+  weather station, with live data, a permanent local history archive,
+  a 12-hour forecast and charts. The app interface is in Spanish.
