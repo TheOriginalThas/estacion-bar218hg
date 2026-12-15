@@ -150,7 +150,10 @@ public final class Protocol {
 
     /**
      * Compara dos tramas SETTINGS fuera de los bytes de fecha/hora
-     * (1-6): devuelve los indices que difieren, para verificar tras
+     * (1-6) y del byte 0, que es estado de la estacion y cambia solo
+     * (observado en real el 2026-12-16: aviso rojo falso «han cambiado
+     * los bytes 0» con la hora bien escrita): devuelve los indices que
+     * difieren, para verificar tras
      * sincronizar que el resto de ajustes quedo intacto. Si alguna
      * trama no mide 20 bytes devuelve null (no comparable).
      */
@@ -159,10 +162,10 @@ public final class Protocol {
                 || before.length != 20 || after.length != 20) {
             return null;
         }
-        int[] tmp = new int[14];
+        int[] tmp = new int[13];
         int n = 0;
         for (int i = 0; i < 20; i++) {
-            if (i >= 1 && i <= 6) continue;
+            if (i <= 6) continue; // 0=estado, 1-6=fecha/hora
             if (before[i] != after[i]) tmp[n++] = i;
         }
         int[] out = new int[n];
@@ -199,6 +202,11 @@ public final class Protocol {
      *  guarda como estacion conocida. */
     public static boolean hasStationService(java.util.Collection<UUID> services) {
         return services != null && services.contains(SERVICE);
+    }
+
+    /** Direccion Bluetooth para registro/diagnostico: nunca en claro. */
+    public static String maskedAddress(String address) {
+        return address == null ? "(sin direccion)" : "XX:XX:XX:XX:XX:XX";
     }
 
     public static String hex(byte[] b) {

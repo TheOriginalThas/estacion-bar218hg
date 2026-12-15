@@ -439,8 +439,9 @@ public class BleManager {
 
     private void connectInternal(BluetoothDevice d) {
         closeGatt();
-        status("Conectando a " + (targetName != null ? targetName : targetAddress) + "...");
-        log("Conectando a " + d.getAddress());
+        status("Conectando a " + (targetName != null ? targetName
+                : Protocol.maskedAddress(targetAddress)) + "...");
+        log("Conectando a " + Protocol.maskedAddress(d.getAddress()));
         gatt = d.connectGatt(ctx, false, gattCallback, BluetoothDevice.TRANSPORT_LE);
         if (gatt == null) {
             log("connectGatt devolvio null");
@@ -795,7 +796,8 @@ public class BleManager {
         for (BluetoothGattCharacteristic c : toSubscribe) {
             subscribe(c);
         }
-        status("Conectado a " + (targetName != null ? targetName : targetAddress)
+        status("Conectado a " + (targetName != null ? targetName
+                : Protocol.maskedAddress(targetAddress))
                 + " - recibiendo datos");
     }
 
