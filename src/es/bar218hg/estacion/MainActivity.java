@@ -31,6 +31,8 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.animation.AlphaAnimation;
+import android.view.animation.Animation;
 import android.view.WindowInsets;
 import android.widget.Button;
 import android.widget.FrameLayout;
@@ -84,6 +86,10 @@ public class MainActivity extends Activity implements BleManager.Listener {
     private TextView forecastSub;
     private TextView forecastConfidence;
     private final TextView[] forecastReasons = new TextView[3];
+    private LinearLayout iceAlertBanner;
+    private TextView iceAlertReason;
+    private boolean iceAlertOn = false;
+    private boolean iceAlertBlinking = false;
     private ForecastModel.Learning forecastLearning;
     private String forecastLearningStation = null;
     private long forecastTrainedThrough = -1;
@@ -1218,6 +1224,33 @@ public class MainActivity extends Activity implements BleManager.Listener {
         forecastTexts.addView(forecastConfidence);
         forecastCard.addView(forecastTexts);
         head.addView(forecastCard);
+        // v3.27: alerta de hielo parpadeante, equivalente al
+        // ICE ALERT de la estación. Oculta sin condiciones.
+        iceAlertBanner = row();
+        iceAlertBanner.setGravity(Gravity.CENTER_VERTICAL);
+        iceAlertBanner.setBackground(rounded(Color.rgb(16, 58, 84),
+                Color.argb(200, 165, 220, 250), 16));
+        iceAlertBanner.setPadding(dp(14), dp(10), dp(14), dp(10));
+        LinearLayout.LayoutParams iceLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        iceLp.setMargins(0, dp(10), 0, 0);
+        iceAlertBanner.setLayoutParams(iceLp);
+        iceAlertBanner.addView(new IconView(this,
+                IconView.SNOWFLAKE, 36));
+        LinearLayout iceTexts = new LinearLayout(this);
+        iceTexts.setOrientation(LinearLayout.VERTICAL);
+        iceTexts.setPadding(dp(12), 0, 0, 0);
+        iceTexts.setLayoutParams(new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView iceTitle = text("Alerta de hielo", 18, true);
+        iceTitle.setTextColor(Color.rgb(165, 220, 250));
+        iceTexts.addView(iceTitle);
+        iceAlertReason = text("", 13, false);
+        iceTexts.addView(iceAlertReason);
+        iceAlertBanner.addView(iceTexts);
+        iceAlertBanner.setVisibility(View.GONE);
+        head.addView(iceAlertBanner);
         View forecastDivider = new View(this);
         forecastDivider.setBackgroundColor(
                 Color.argb(110, 100, 149, 237));
@@ -1441,7 +1474,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
         buildEditorEntry(hist);
 
         // ---------- Pestana Ajustes ----------
-        TextView versionView = text("Versión 3.26", 16, true);
+        TextView versionView = text("Versión 3.27", 16, true);
         versionView.setTextColor(IconView.CORNFLOWER);
         versionView.setPadding(dp(2), dp(10), dp(2), dp(2));
         settings.addView(versionView);
@@ -2352,7 +2385,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
         LinearLayout dateRow = row();
         dateRow.setGravity(Gravity.CENTER_VERTICAL);
         editorDateInput = new EditText(this);
-        editorDateInput.setHint("01/01/2026 18:00");
+        editorDateInput.setHint("13/12/2026 18:00");
         editorDateInput.setSingleLine(true);
         editorDateInput.setTextColor(INK);
         editorDateInput.setHintTextColor(FAINT);
@@ -2742,7 +2775,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
         long tMin = parseEditorDate(text);
         if (tMin == Long.MIN_VALUE) {
             setEditorStatus("Fecha no entendida. Escríbela como "
-                    + "01/01/2026 18:00.", true);
+                    + "13/12/2026 18:00.", true);
             return;
         }
         Archive.Series s = archive.view(viewerStation, editorSeries);
@@ -4344,6 +4377,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
     @Override
     protected void onPause() {
         super.onPause();
+        stopIceBlink();
         if (archive != null) archive.flush();
     }
 
@@ -4381,6 +4415,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
             }
         }
         refreshBatteryBanner();
+        if (iceAlertOn) startIceBlink();
     }
 
     @Override
@@ -4471,6 +4506,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
     }
 
     protected void onDestroy() {
+        stopIceBlink();
         if (archive != null) archive.flush();
         handler.removeCallbacks(historyTimeout);
         handler.removeCallbacks(historyIdle);
@@ -4864,6 +4900,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
         forecastSub.setText(out.subphrase);
         forecastConfidence.setText("Confianza " + out.confidenceLabel
                 + " · " + out.confidence + " %");
+        updateIceAlert(in.extTemp, out.dew);
         for (int i = 0; i < forecastReasons.length; i++) {
             forecastReasons[i].setText(i < out.reasons.size()
                     ? out.reasons.get(i) : "");
@@ -4871,6 +4908,34 @@ public class MainActivity extends Activity implements BleManager.Listener {
                     i < out.reasons.size() ? View.VISIBLE : View.GONE);
         }
         fitForecastCardText();
+    }
+
+    /** Alerta de hielo: banda parpadeante solo con condiciones. */
+    private void updateIceAlert(double extTemp, double dew) {
+        iceAlertOn = IceAlert.active(iceAlertOn, extTemp, dew);
+        if (!iceAlertOn) {
+            stopIceBlink();
+            iceAlertBanner.setVisibility(View.GONE);
+            return;
+        }
+        iceAlertReason.setText(IceAlert.reason(extTemp, dew));
+        iceAlertBanner.setVisibility(View.VISIBLE);
+        startIceBlink();
+    }
+
+    private void startIceBlink() {
+        if (iceAlertBlinking || iceAlertBanner == null) return;
+        AlphaAnimation blink = new AlphaAnimation(1f, 0.35f);
+        blink.setDuration(700);
+        blink.setRepeatMode(Animation.REVERSE);
+        blink.setRepeatCount(Animation.INFINITE);
+        iceAlertBanner.startAnimation(blink);
+        iceAlertBlinking = true;
+    }
+
+    private void stopIceBlink() {
+        if (iceAlertBanner != null) iceAlertBanner.clearAnimation();
+        iceAlertBlinking = false;
     }
 
     /**
