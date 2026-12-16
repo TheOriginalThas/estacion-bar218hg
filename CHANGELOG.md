@@ -8,6 +8,18 @@ All notable changes to this project are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [3.27] - 2026-12-16
+
+### Añadido / Added
+
+- Alerta de hielo parpadeante en la tarjeta de previsión,
+  equivalente al ICE ALERT de la estación: se enciende con
+  Exterior ≤ 3,0 °C y punto de rocío ≤ 1,0 °C, o con Exterior
+  ≤ 0 °C, y se apaga al superar 3,5 °C. / Blinking ice alert in
+  the forecast card, equivalent to the station's ICE ALERT: it
+  turns on with outdoor ≤ 3.0 °C and dew point ≤ 1.0 °C, or with
+  outdoor ≤ 0 °C, and turns off above 3.5 °C.
+
 ## [3.26] - 2026-12-16
 
 ### Corregido / Fixed
