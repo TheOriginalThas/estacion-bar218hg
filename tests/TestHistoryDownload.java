@@ -11,7 +11,7 @@ import java.time.ZoneId;
 import java.time.ZonedDateTime;
 
 /**
- * Reproduccion de la captura de el usuario del 14/12/2026 20:57:
+ * Reproduccion de una captura de ejemplo:
  * Interior, Exterior, Dormitorio y presion cortados a la vez,
  * hueco aproximado 06:00-17:00 y solo 23 datos nuevos. La forma
  * encaja con recibir solo la ultima trama de cada serie (T/H 5 h,

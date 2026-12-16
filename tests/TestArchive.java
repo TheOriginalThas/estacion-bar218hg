@@ -391,7 +391,7 @@ public class TestArchive {
         check(bigRejected, "zip manipulado: manifiesto enorme rechazado");
         java.io.ByteArrayOutputStream manyOut = new java.io.ByteArrayOutputStream();
         java.util.zip.ZipOutputStream many = new java.util.zip.ZipOutputStream(manyOut);
-        for (int i = 0; i < 300; i++) {
+        for (int i = 0; i < 500; i++) {
             many.putNextEntry(new java.util.zip.ZipEntry(
                     "estaciones/est_" + i + "/serie_0.bin"));
             many.write(new byte[]{1}); many.closeEntry();
@@ -401,6 +401,135 @@ public class TestArchive {
         try { ard.readBackup(new java.io.ByteArrayInputStream(manyOut.toByteArray())); }
         catch (Exception e) { manyRejected = true; }
         check(manyRejected, "zip manipulado: demasiadas entradas rechazado");
+
+        // ---- v3.26: limites coherentes y cobertura completa ----
+        // Copia maxima admitida: 32 estaciones x 13 series + manifiesto
+        // = 417 entradas; exportada por la app, debe poder restaurarse.
+        File dirE = new File(args[0] + "-e");
+        dirE.mkdirs();
+        for (File f : dirE.listFiles()) deleteTree(f);
+        Archive are = new Archive(dirE);
+        for (int st = 0; st < 32; st++) {
+            are.setCurrentStation(String.format("est_%02d", st));
+            for (int ser = 0; ser <= Archive.SERIES_PRESSURE; ser++) {
+                are.merge(ser, new long[]{t0},
+                        new int[]{ser == Archive.SERIES_PRESSURE ? 9515 : 200},
+                        new int[]{50}, true, false);
+            }
+        }
+        java.io.ByteArrayOutputStream maxOut =
+                new java.io.ByteArrayOutputStream();
+        are.exportBackup(maxOut, null);
+        Archive.Backup maxBackup = ard.readBackup(
+                new java.io.ByteArrayInputStream(maxOut.toByteArray()));
+        check(maxBackup.data.size() == 32
+                && maxBackup.totalSamples == 32 * 13,
+                "copia maxima (32x13) exportada se puede leer");
+        File dirG = new File(args[0] + "-g");
+        dirG.mkdirs();
+        for (File f : dirG.listFiles()) deleteTree(f);
+        Archive arg2 = new Archive(dirG);
+        arg2.importBackupReplace(maxBackup);
+        check(arg2.totalSamples() == 32 * 13,
+                "copia maxima se restaura entera (ida y vuelta)");
+        // Limites que faltaban: duplicados, estaciones, por serie,
+        // total y muestras.
+        check(rejectZip(ard, new String[][]{
+                {"manifiesto.txt", "copia-archivo-bar218hg\n"},
+                {"manifiesto.txt", "copia-archivo-bar218hg\n"}}),
+                "limite: manifiesto duplicado rechazado");
+        check(rejectZip(ard, new String[][]{
+                {"manifiesto.txt", "copia-archivo-bar218hg\n"},
+                {"estaciones/est_a/serie_0.bin", "x"},
+                {"estaciones/est_a/serie_0.bin", "x"}}),
+                "limite: serie duplicada rechazada");
+        String[][] manyStations = new String[34][];
+        manyStations[0] = new String[]{"manifiesto.txt",
+                "copia-archivo-bar218hg\n"};
+        for (int i = 0; i < 33; i++) {
+            manyStations[i + 1] = new String[]{
+                    "estaciones/est_" + i + "/serie_0.bin", "x"};
+        }
+        check(rejectZip(ard, manyStations),
+                "limite: 33 estaciones rechazadas");
+        check(rejectBigEntry(ard, 16 * 1024 * 1024 + 1, 1),
+                "limite: serie de mas de 16 MiB rechazada");
+        check(rejectBigEntry(ard, 13 * 1024 * 1024, 5),
+                "limite: copia de mas de 64 MiB rechazada");
+        File dirH = new File(args[0] + "-h");
+        dirH.mkdirs();
+        for (File f : dirH.listFiles()) deleteTree(f);
+        Archive arh = new Archive(dirH);
+        int tooMany = 2000001;
+        long[] bt = new long[tooMany];
+        int[] ba = new int[tooMany], bb = new int[tooMany];
+        for (int i = 0; i < tooMany; i++) {
+            bt[i] = t0 + i * 60L; ba[i] = 200; bb[i] = 50;
+        }
+        arh.merge(0, bt, ba, bb, true, false);
+        java.io.ByteArrayOutputStream samplesOut =
+                new java.io.ByteArrayOutputStream();
+        arh.exportBackup(samplesOut, null);
+        boolean samplesRejected = false;
+        try {
+            ard.readBackup(new java.io.ByteArrayInputStream(
+                    samplesOut.toByteArray()));
+        } catch (Exception e) { samplesRejected = true; }
+        check(samplesRejected,
+                "limite: mas de 2.000.000 de muestras rechazadas");
+
+        // ---- v3.26: restauracion interrumpida se recupera ----
+        // a) Sin diario (version anterior): archivo apartado y vacio.
+        File dirF = new File(args[0] + "-f");
+        dirF.mkdirs();
+        for (File f : dirF.listFiles()) deleteTree(f);
+        Archive arf = new Archive(dirF);
+        arf.merge(0, new long[]{t0}, new int[]{210}, new int[]{40},
+                true, false);
+        File asideF = new File(dirF, "respaldo_previo_1");
+        asideF.mkdirs();
+        check(new File(dirF, "estaciones").renameTo(
+                new File(asideF, "estaciones")),
+                "interrupcion: se simula el apartado sin diario");
+        Archive arf2 = new Archive(dirF);
+        check(arf2.load(0).n == 1 && arf2.load(0).a[0] == 210,
+                "interrupcion sin diario: original recuperado al arrancar");
+        // b) Con diario en fase apartado y copia preparada verificada:
+        // se completa el cambio al arrancar.
+        File staging = new File(dirF, "restauracion_en_curso");
+        File stagedSeries = new File(staging,
+                "estaciones/sin_identificar/serie_0.bin");
+        stagedSeries.getParentFile().mkdirs();
+        Archive arTmp = new Archive(new File(args[0] + "-tmp"));
+        arTmp.merge(0, new long[]{t0, t0 + 60}, new int[]{100, 101},
+                new int[]{10, 11}, true, false);
+        java.nio.file.Files.copy(new File(args[0]
+                + "-tmp/estaciones/sin_identificar/serie_0.bin").toPath(),
+                stagedSeries.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        java.nio.file.Files.write(new File(staging, "COMPLETA").toPath(),
+                "muestras=2\n".getBytes("UTF-8"));
+        File asideF2 = new File(dirF, "respaldo_previo_2");
+        asideF2.mkdirs();
+        new File(dirF, "estaciones").renameTo(
+                new File(asideF2, "estaciones"));
+        java.nio.file.Files.write(new File(dirF, "restauracion.txt")
+                .toPath(), ("fase=apartado\nrespaldo=respaldo_previo_2\n")
+                .getBytes("UTF-8"));
+        Archive arf3 = new Archive(dirF);
+        check(arf3.load(0).n == 2 && arf3.load(0).a[0] == 100
+                && !staging.exists()
+                && !new File(dirF, "restauracion.txt").exists(),
+                "interrupcion con diario: cambio completado al arrancar");
+        // c) Diario en fase preparada con el original intacto: se
+        // descarta lo preparado y manda el original.
+        staging.mkdirs();
+        java.nio.file.Files.write(new File(dirF, "restauracion.txt")
+                .toPath(), ("fase=preparada\nrespaldo=respaldo_previo_3\n")
+                .getBytes("UTF-8"));
+        Archive arf4 = new Archive(dirF);
+        check(arf4.load(0).n == 2 && !staging.exists(),
+                "interrupcion antes de sustituir: original intacto");
 
         // ---- v2.3: historico cruzando cambio de hora, cota de 1 h ----
         // Otono 2026-10-25: descarga antes (01:30 CEST), durante el
@@ -469,5 +598,50 @@ public class TestArchive {
                 "verificacion: trama de otra longitud no comparable");
 
         System.out.println("TODOS LOS TESTS OK");
+    }
+
+    static boolean rejectZip(Archive ar, String[][] entries) {
+        try {
+            java.io.ByteArrayOutputStream out =
+                    new java.io.ByteArrayOutputStream();
+            java.util.zip.ZipOutputStream zip =
+                    new java.util.zip.ZipOutputStream(out);
+            for (String[] e : entries) {
+                zip.putNextEntry(new java.util.zip.ZipEntry(e[0]));
+                zip.write(e[1].getBytes("UTF-8"));
+                zip.closeEntry();
+            }
+            zip.finish();
+            ar.readBackup(new java.io.ByteArrayInputStream(
+                    out.toByteArray()));
+            return false;
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    static boolean rejectBigEntry(Archive ar, int entryBytes, int count) {
+        try {
+            java.io.ByteArrayOutputStream out =
+                    new java.io.ByteArrayOutputStream();
+            java.util.zip.ZipOutputStream zip =
+                    new java.util.zip.ZipOutputStream(out);
+            zip.putNextEntry(new java.util.zip.ZipEntry("manifiesto.txt"));
+            zip.write("copia-archivo-bar218hg\n".getBytes("UTF-8"));
+            zip.closeEntry();
+            byte[] zeros = new byte[entryBytes];
+            for (int i = 0; i < count; i++) {
+                zip.putNextEntry(new java.util.zip.ZipEntry(
+                        "estaciones/est_" + i + "/serie_0.bin"));
+                zip.write(zeros);
+                zip.closeEntry();
+            }
+            zip.finish();
+            ar.readBackup(new java.io.ByteArrayInputStream(
+                    out.toByteArray()));
+            return false;
+        } catch (Exception e) {
+            return true;
+        }
     }
 }

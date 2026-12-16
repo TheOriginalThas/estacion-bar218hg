@@ -9,7 +9,7 @@ import java.time.ZonedDateTime;
 
 /**
  * Tests sinteticos v3.4: cruce interior/exterior tras cambio de
- * pilas (captura de el usuario 13/12 19:12, exterior a 22 C por la tarde).
+ * pilas (captura de ejemplo con exterior calido por la tarde).
  * Causa: el byte 0 de la trama de historico (data_type) se ignoraba,
  * asi que tramas tardias del canal anterior entraban en el
  * acumulador del siguiente y se guardaban en su serie. Ademas los
