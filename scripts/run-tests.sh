@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export LANG="${LANG:-C.UTF-8}" LC_ALL="${LC_ALL:-C.UTF-8}"
 AJAR="${ANDROID_JAR:?Define ANDROID_JAR (ruta a android.jar)}"
-rm -rf build/test-classes
+rm -rf build/test-classes build/test-data-*
 mkdir -p build/test-classes
 if [ -n "${ECJ_JAR:-}" ]; then
   java -Dfile.encoding=UTF-8 -jar "$ECJ_JAR" -encoding UTF-8 -proc:none \
