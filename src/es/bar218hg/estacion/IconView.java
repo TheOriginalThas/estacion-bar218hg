@@ -20,6 +20,7 @@ public class IconView extends View {
     public static final int DROPLET = 2;
     public static final int GAUGE = 3;
     public static final int BATTERY = 4;    // usa batteryLevel / batteryLow
+    public static final int SNOWFLAKE = 5;  // alerta de hielo
 
     /** Azul aciano, color protagonista de la app. */
     public static final int CORNFLOWER = Color.rgb(100, 149, 237); // #6495ED
@@ -82,6 +83,7 @@ public class IconView extends View {
             case DROPLET: drawDroplet(c); break;
             case GAUGE: drawGauge(c); break;
             case BATTERY: drawBattery(c); break;
+            case SNOWFLAKE: drawSnowflake(c); break;
         }
         c.restore();
     }
@@ -191,6 +193,32 @@ public class IconView extends View {
                 float dx = (float) Math.cos(a) * 9;
                 float dy = (float) Math.sin(a) * 9;
                 c.drawLine(p[0] - dx, p[1] - dy, p[0] + dx, p[1] + dy, paint);
+            }
+        }
+        paint.setStyle(Paint.Style.FILL);
+    }
+
+    /** Copo grande de la alerta de hielo. */
+    private void drawSnowflake(Canvas c) {
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setColor(Color.rgb(165, 220, 250));
+        paint.setStrokeWidth(7);
+        paint.setStrokeCap(Paint.Cap.ROUND);
+        for (int i = 0; i < 3; i++) {
+            double a = i * Math.PI / 3;
+            float dx = (float) Math.cos(a) * 38;
+            float dy = (float) Math.sin(a) * 38;
+            c.drawLine(50 - dx, 50 - dy, 50 + dx, 50 + dy, paint);
+            for (int sign = -1; sign <= 1; sign += 2) {
+                float tx = 50 + sign * dx * 0.68f;
+                float ty = 50 + sign * dy * 0.68f;
+                for (int b = -1; b <= 1; b += 2) {
+                    double ba = a + (sign > 0 ? 0 : Math.PI)
+                            + b * Math.PI / 4;
+                    c.drawLine(tx, ty,
+                            tx + (float) Math.cos(ba) * 15,
+                            ty + (float) Math.sin(ba) * 15, paint);
+                }
             }
         }
         paint.setStyle(Paint.Style.FILL);
