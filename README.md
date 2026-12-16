@@ -1,6 +1,6 @@
 # Estación BAR218HG
 
-**Descargar la APK / Download the APK:** [estacion-bar218hg-v3.28.apk](https://github.com/TheOriginalThas/estacion-bar218hg/releases/download/v3.28/estacion-bar218hg-v3.28.apk)
+**Descargar la APK / Download the APK:** [estacion-bar218hg-v4.1.apk](https://github.com/TheOriginalThas/estacion-bar218hg/releases/download/v4.1/estacion-bar218hg-v4.1.apk)
 
 Aplicación Android independiente y de código abierto para consultar una
 estación meteorológica **Oregon Scientific BAR218HG** por Bluetooth LE,
@@ -59,28 +59,27 @@ que compartirlo no revele dónde está.
 ## Compilar
 
 Sin Gradle. Necesitas un JDK 17, las build-tools de Android (aapt2, d8,
-zipalign, apksigner), la plataforma `android.jar` (API 35) y el compilador
-ECJ. Ajusta las rutas con variables de entorno:
+zipalign, apksigner), la plataforma `android.jar` (API 35), el compilador
+ECJ y tu propia clave de firma. El script exige todas estas variables de
+entorno (las dos contraseñas van en ficheros, nunca en el código):
 
 ```bash
 export JAVA_HOME=/ruta/al/jdk17
-export ANDROID_BUILD_TOOLS=/ruta/a/build-tools/35.0.0
+export PATH="$JAVA_HOME/bin:$PATH"
+export BUILD_TOOLS=/ruta/a/build-tools/35.0.0
 export ANDROID_JAR=/ruta/a/platforms/android-35/android.jar
 export ECJ_JAR=/ruta/a/ecj.jar
-./build.sh
-```
-
-Eso genera `build/EstacionBAR218HG-unsigned.apk`. Para firmarla con tu
-propia clave:
-
-```bash
 export KEYSTORE=/ruta/a/tu-clave.p12
 export KEY_ALIAS=tu-alias
-export KEYSTORE_PASS_FILE=/ruta/a/fichero-con-la-contrasena
+export KEYSTORE_PASS_FILE=/ruta/a/fichero-con-la-contrasena-del-almacen
+export KEY_PASS_FILE=/ruta/a/fichero-con-la-contrasena-de-la-clave
 ./build.sh
 ```
 
-La clave de firma nunca debe subirse al repositorio (ver `.gitignore`).
+Eso compila, firma y verifica la APK, y la deja en la raíz del proyecto
+como `Estacion BAR218HG v4.1.apk` (puedes cambiar el destino con la
+variable `OUT`). No hay APK sin firmar. La clave de firma nunca debe
+subirse al repositorio (ver `.gitignore`).
 
 ## Tests
 
@@ -155,29 +154,27 @@ Bluetooth address and the station configuration coordinates
 ## Building
 
 No Gradle. You need a JDK 17, the Android build-tools (aapt2, d8,
-zipalign, apksigner), the `android.jar` platform (API 35) and the ECJ
-compiler. Set the paths with environment variables:
+zipalign, apksigner), the `android.jar` platform (API 35), the ECJ
+compiler and your own signing key. The script requires all of these
+environment variables (both passwords live in files, never in code):
 
 ```bash
 export JAVA_HOME=/path/to/jdk17
-export ANDROID_BUILD_TOOLS=/path/to/build-tools/35.0.0
+export PATH="$JAVA_HOME/bin:$PATH"
+export BUILD_TOOLS=/path/to/build-tools/35.0.0
 export ANDROID_JAR=/path/to/platforms/android-35/android.jar
 export ECJ_JAR=/path/to/ecj.jar
-./build.sh
-```
-
-That produces `build/EstacionBAR218HG-unsigned.apk`. To sign it with your
-own key:
-
-```bash
 export KEYSTORE=/path/to/your-key.p12
 export KEY_ALIAS=your-alias
-export KEYSTORE_PASS_FILE=/path/to/password-file
+export KEYSTORE_PASS_FILE=/path/to/keystore-password-file
+export KEY_PASS_FILE=/path/to/key-password-file
 ./build.sh
 ```
 
-The signing key must never be uploaded to the repository (see
-`.gitignore`).
+That builds, signs and verifies the APK, leaving it in the project root
+as `Estacion BAR218HG v4.1.apk` (set `OUT` to change the destination).
+There is no unsigned APK. The signing key must never be uploaded to the
+repository (see `.gitignore`).
 
 ## Tests
 

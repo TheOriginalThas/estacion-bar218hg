@@ -8,6 +8,36 @@ All notable changes to this project are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [4.1] - 2026-12-16
+
+### Corregido / Fixed
+
+- Exportación e importación de copias corregidas definitivamente:
+  exportar aplica los mismos límites que importar (estaciones,
+  series, muestras y tamaños) y se rechaza antes de escribir nada
+  si el archivo los supera, así la app nunca genera un ZIP que
+  ella misma rechace. «Fusionar» cuenta solo las muestras que
+  quedaron guardadas y avisa en pantalla si la fusión fue
+  parcial. «Sustituir» verifica la copia en su sitio antes de
+  darla por buena, conserva el respaldo previo hasta verificar y
+  lo ofrece para restaurar si algo no verifica; un archivo vacío
+  ya no resucita datos de un respaldo antiguo sin diario de
+  restauración, y los respaldos previos se podan a los dos más
+  recientes. Instrucciones de compilación del README corregidas
+  para coincidir con `build.sh`. / Backup export and import fixed
+  for good: export applies the same limits as import (stations,
+  series, samples and sizes) and is rejected before writing
+  anything if the archive exceeds them, so the app never
+  generates a ZIP it would itself reject. "Merge" counts only
+  samples that were actually saved and warns on screen if the
+  merge was partial. "Replace" verifies the backup in place
+  before accepting it, keeps the previous archive until verified
+  and offers to restore it if anything fails verification; an
+  empty archive no longer resurrects data from an old backup
+  without a restore journal, and previous backups are pruned to
+  the two most recent. README build instructions corrected to
+  match `build.sh`.
+
 ## [3.28] - 2026-12-16
 
 ### Añadido / Added
