@@ -6,7 +6,7 @@ import java.util.Calendar;
 import java.util.TimeZone;
 
 /**
- * Tests sintéticos v3.1: regla de el usuario para el histórico tras un
+ * Tests sintéticos v3.1: regla del usuario para el histórico tras un
  * cambio de pilas. Sin pausa de 8 días: el histórico se importa
  * siempre, pero al guardar cada valor se comprueba si ya hay otro
  * diferente en ese minuto; si lo hay, se respeta el que está.
@@ -102,7 +102,7 @@ public class TestHistoryMerge {
         // Sin pausa de 8 días: aunque la hora de la estación difiera
         // más de 2 horas (cambio de pilas), el histórico se importa
         // igual y rellena huecos; solo choca donde ya hay otro valor.
-        TimeZone mad = TimeZone.getTimeZone("Europe/Paris");
+        TimeZone mad = TimeZone.getTimeZone("Europe/Madrid");
         Calendar cal = Calendar.getInstance(mad);
         cal.clear();
         cal.set(2026, Calendar.DECEMBER, 13, 16, 54, 0);

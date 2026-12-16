@@ -84,7 +84,7 @@ public class TestHistoryGuard {
                 "sin servicio BAR218HG: no se guarda como estacion");
         check(!es.bar218hg.estacion.Protocol.hasStationService(null),
                 "sin servicios: no es la estacion");
-        TimeZone mad = TimeZone.getTimeZone("Europe/Paris");
+        TimeZone mad = TimeZone.getTimeZone("Europe/Madrid");
         Calendar cal = Calendar.getInstance(mad);
         cal.clear();
         cal.set(2026, Calendar.DECEMBER, 13, 16, 31, 0);

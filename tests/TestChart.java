@@ -89,7 +89,7 @@ public class TestChart {
                     "mezcla historico horario + en vivo: una sola linea");
         }
 
-        // Historico con una hora perdida (salto de 120 min entre horas): se une
+        // Historico con una hora perdida (salto de 120 min): hueco v4.6
         {
             int n = 100;
             long[] t = new long[n];
@@ -99,7 +99,7 @@ public class TestChart {
                 v[i] = 18;
             }
             ChartLogic.Columns r = col(t, v, t0, t0 + 10080, 300);
-            check(segments(r) == 1, "historico con una hora perdida: se une");
+            check(segments(r) == 2, "historico con una hora perdida: hueco, no se inventa");
         }
 
         // Historico con 3 dias sin descargar: hueco, no se une
@@ -144,7 +144,7 @@ public class TestChart {
         check(ChartLogic.isGap(61, 1, 1), "isGap: 61 entre minutos es hueco");
         check(!ChartLogic.isGap(20, 1, 1), "isGap: 20 min en vivo se tolera");
         check(ChartLogic.isGap(181, 60, 60), "isGap: >3 h siempre hueco");
-        check(!ChartLogic.isGap(120, 60, 60), "isGap: 2 h entre horas se une");
+        check(ChartLogic.isGap(120, 60, 60), "isGap v4.6: 2 h entre horas es hueco");
         check(ChartLogic.isGap(180, 1, 1), "isGap: 3 h entre minutos es hueco");
 
         // Muestra aislada de verdad: un solo punto, sin linea inventada
@@ -156,7 +156,7 @@ public class TestChart {
                     "muestra unica: un punto, nada mas");
         }
 
-        // Caso observado: puntos por minuto antiguos + horario nuevo
+        // Captura de ejemplo: puntos por minuto antiguos + horario nuevo
         // con hueco comun 06:00-17:00. El tramo horario se une y el
         // hueco real corta; el tramo corto final no se oculta.
         {
@@ -182,6 +182,35 @@ public class TestChart {
             check(segments(col(t, v, t0, t0 + 1440, 600)) == 2,
                     "presion 24 h: hueco real corta, horario se une");
         }
+
+
+        // v4.6 hueco no escala por vecino + bordes fuera de ventana
+        {
+            long[] t = {t0, t0 + 60, t0 + 210, t0 + 270};
+            float[] v = {20f, 20f, 20f, 20f};
+            check(ChartLogic.isGap(150, 60, 60),
+                    "v4.6 hueco 150 min con vecino horario corta");
+            check(!ChartLogic.isGap(60, 60, 60),
+                    "v4.6 cadencia horaria se une");
+            ChartLogic.Columns r = ChartLogic.columnize(
+                    t, v, 0, t.length, t0 + 30, t0 + 240, 100);
+            int inWindow = 0;
+            for (int j = 0; j < r.filledCount; j++) {
+                inWindow += r.count[r.filled[j]];
+            }
+            check(inWindow == 2,
+                    "v4.6 bordes sin muestra fuera de ventana");
+        }
+
+
+        // v4.7 L5: Todo sigue a los datos si no se movio a mano
+        check(ChartLogic.shouldReapplyRange(-1, false, true),
+                "v4.7 L5 rango Todo reaplica con datos nuevos");
+        check(!ChartLogic.shouldReapplyRange(-1, true, true),
+                "v4.7 L5 Todo movido a mano se respeta");
+        check(ChartLogic.shouldReapplyRange(1440, false, true)
+                && !ChartLogic.shouldReapplyRange(1440, true, true),
+                "v4.7 L5 Dia sigue/respeta ventana manual");
 
         System.out.println("TODOS LOS TESTS DE GRAFICA OK");
     }

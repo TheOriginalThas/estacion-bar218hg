@@ -452,7 +452,7 @@ public class TestHistoryUi {
                 "desplegable sensores v3.16: sin sensores, solo interior");
         int[] vis = HistoryUi.visibleDownloadChannels(has);
         check(vis.length == 3 && vis[0] == 0 && vis[1] == 1 && vis[2] == 2,
-                "selector descarga v3.16: interior, exterior y dormitorio");
+                "selector descarga v3.16: interior, exterior y buhardilla");
         int[] visNone = HistoryUi.visibleDownloadChannels(none);
         check(visNone.length == 1 && visNone[0] == 0,
                 "selector descarga v3.16: sin sensores, solo interior");
@@ -540,7 +540,7 @@ public class TestHistoryUi {
                         true, 2.7, 12.0, 6.8, "°C", 184)
                 + "\n" + HistoryUi.viewerStatsSensorText("Dormitorio",
                         true, 19.8, 21.4, 20.5, "°C", 5);
-        // Pantalla de el usuario: ~360 dp menos raíz/página/tarjeta/
+        // Pantalla del usuario: ~360 dp menos raíz/página/tarjeta/
         // barra = ~232 dp útiles; densidad 2.
         HistoryUi.StatsFit fitPhone = HistoryUi.fitViewerStats(
                 block, 232f * 2f, 2f, 2f, measurer);
@@ -554,7 +554,7 @@ public class TestHistoryUi {
                 "ajuste: formato corto sin muestras sueltas");
         check(fitPhone.textPx / 2f >= 10.5f
                         && fitPhone.textPx / 2f <= 13f,
-                "ajuste: letra legible en el movil de el usuario");
+                "ajuste: letra legible en el móvil del usuario");
         // Pantalla ancha: formato completo a 13 sp.
         HistoryUi.StatsFit fitWide = HistoryUi.fitViewerStats(
                 block, 420f * 2f, 2f, 2f, measurer);
@@ -633,7 +633,7 @@ public class TestHistoryUi {
                 + "Dormitorio: mín 19,8 · máx 23,1 · media 20,7 °C"
                 + " · 15 muestras"),
                 "superpuesto: rango y una linea por serie, sin perder datos");
-        // Horizontal de el usuario: 800 dp de ancho, panel hasta 540 dp
+        // Horizontal del usuario: 800 dp de ancho, panel hasta 540 dp
         // utiles; densidad 3 (2400x1080).
         HistoryUi.StatsFit fitOverlay =
                 HistoryUi.fitCompactViewerStats(
@@ -716,6 +716,49 @@ public class TestHistoryUi {
                 && HistoryUi.unsavedText("Exterior")
                         .contains("reintentarlo"),
                 "v4.3: aviso recibido sin guardar, reintentable");
+
+
+        // v4.6 resultado/altitud
+        check(!HistoryUi.resultText("", false, 0, 0, 0, "",
+                "Interior").contains("✓"),
+                "v4.6 incompleta sin nombre no lleva check");
+        check(HistoryUi.parseAltitude("7000")
+                == HistoryUi.ALTITUDE_INVALID,
+                "v4.6 altitud fuera de rango plausible rechazada");
+        check(HistoryUi.parseAltitude("640,6") == 641,
+                "v4.6 altitud decimal redondea (avisado en UI)");
+
+
+        // v4.7 M5/L6: diagnostico acotado/deduplicado, caducidad
+        check(HistoryUi.capText("1234567890", 4).startsWith("1234")
+                && HistoryUi.capText("1234567890", 4).length() < 80,
+                "v4.7 M5 texto diagnostico acotado");
+        java.util.List<String> dup47 = HistoryUi.dedupeConsecutive(
+                java.util.Arrays.asList("a", "a", "a", "b", "b", "c"));
+        check(dup47.size() == 3 && dup47.get(0).contains("(x3)")
+                && dup47.get(1).contains("(x2)"),
+                "v4.7 M5 registro deduplicado con contador");
+        {
+            es.bar218hg.estacion.StationState st47 =
+                    new es.bar218hg.estacion.StationState();
+            long now47 = 100000000L;
+            st47.slots[1].temp = 2f; st47.slots[1].hum = 80f;
+            st47.slots[1].updatedAt = now47 - 14 * 60000L;
+            check(st47.sensorRecent(1, now47),
+                    "v4.7 L6 dato de 14 min reciente");
+            st47.slots[1].updatedAt = now47 - 16 * 60000L;
+            check(!st47.sensorRecent(1, now47),
+                    "v4.7 L6 caducado >15 min sin dato reciente");
+            st47.slots[1].updatedAt = now47;
+            st47.linkMask = 1; // canal 1 sin enlace segun estacion
+            check(st47.sensorStale(1)
+                    && !st47.sensorRecent(1, now47),
+                    "v4.7 L6 sensorStale consultado (hielo/prevision)");
+            st47.pressure = 1000f;
+            st47.pressureAt = now47 - 16 * 60000L;
+            check(!st47.pressureRecent(now47),
+                    "v4.7 L6 presion caducada >15 min");
+        }
 
         System.out.println("TestHistoryUi: " + checks
                 + " comprobaciones en verde");

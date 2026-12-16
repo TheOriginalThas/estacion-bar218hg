@@ -42,7 +42,7 @@ public class TestForecast {
     }
 
     public static void main(String[] args) {
-        TimeZone.setDefault(TimeZone.getTimeZone("Europe/Paris"));
+        TimeZone.setDefault(TimeZone.getTimeZone("Europe/Madrid"));
 
         // Anticiclón del boceto aprobado
         ForecastModel.Output o = ForecastModel.predict(base(), null);
@@ -108,6 +108,7 @@ public class TestForecast {
         ForecastModel.Learning l = new ForecastModel.Learning();
         ForecastModel.Outcome hit = new ForecastModel.Outcome();
         hit.samples = 12; hit.wetFraction = 0.0; hit.humMean = 60;
+        hit.firstSampleMin = 0; hit.lastSampleMin = 660; hit.maxGapMin = 60;
         for (int i = 0; i < 3; i++) {
             ForecastModel.Record r = new ForecastModel.Record();
             r.regime = ForecastModel.STABLE_COLD; r.confidence = 82;
@@ -127,6 +128,7 @@ public class TestForecast {
                         + l.bias[ForecastModel.STABLE_COLD]);
         ForecastModel.Outcome miss = new ForecastModel.Outcome();
         miss.samples = 12; miss.wetFraction = 0.8; miss.humMean = 95;
+        miss.firstSampleMin = 0; miss.lastSampleMin = 660; miss.maxGapMin = 60;
         double calBefore = l.calibration[ForecastModel.STABLE_COLD];
         for (int i = 0; i < 80; i++) {
             ForecastModel.Record r = new ForecastModel.Record();
@@ -164,12 +166,12 @@ public class TestForecast {
         // Entrenamiento retrospectivo: marca de agua, sin repetir
         ForecastModel.SeriesData d2 = series(24 * 20, 1020, 0.02, 4, 65, 0);
         ForecastModel.Learning l2 = new ForecastModel.Learning();
-        int trained = l2.trainRetrospective(d2, 1500);
+        int trained = l2.trainRetrospective(d2, 1500, d2.tMin[d2.n-1] + 720);
         check(trained > 300, "retrospectivo entrena archivo: " + trained);
         long wm = l2.processedThroughMin;
         check(wm == d2.tMin[d2.n - 1] - 720,
                 "marca de agua hasta última hora evaluable");
-        int again = l2.trainRetrospective(d2, 1500);
+        int again = l2.trainRetrospective(d2, 1500, d2.tMin[d2.n-1] + 720);
         check(again == 0 && l2.processedThroughMin == wm,
                 "segunda pasada no repite horas");
         check(l2.records.isEmpty(), "sin log de casos guardado");
@@ -186,7 +188,7 @@ public class TestForecast {
         // Una conexión nueva aporta ~24 casos
         ForecastModel.SeriesData d3 = series(24 * 21, 1020, 0.02, 4, 65, 0);
         // mismo t0 que d2: series() usa mismo origen
-        int more = l2.trainRetrospective(d3, 1500);
+        int more = l2.trainRetrospective(d3, 1500, d3.tMin[d3.n-1] + 720);
         check(more >= 20 && more <= 28,
                 "día nuevo aporta ~24 casos: " + more);
         check(l2.encode().length() < 2048,
@@ -218,6 +220,84 @@ public class TestForecast {
         check(IceAlert.reason(-1.0, Double.NaN)
                         .equals("Exterior -1,0 °C · helada"),
                 "hielo: motivo helada sin rocío");
+
+
+        // ===== v4.6 sin inventar / caducidad / aprendizaje =====
+        {
+            ForecastModel.Input noTrend = base();
+            noTrend.dp3 = Double.NaN; noTrend.dp6 = Double.NaN;
+            ForecastModel.Output o2 =
+                    ForecastModel.predict(noTrend, null);
+            check(o2.regime == ForecastModel.UNKNOWN
+                    && !o2.phrase.contains("Estable"),
+                    "v4.6 sin tendencia no dice estable");
+            ForecastModel.Input stale = base();
+            stale.extAgeMin = 300;
+            check(ForecastModel.predict(stale, null).regime
+                    == ForecastModel.UNKNOWN,
+                    "v4.6 en vivo caducado no es actual");
+            ForecastModel.Input dryCold = base();
+            dryCold.seaPressure = 1006; dryCold.dp6 = -4;
+            dryCold.dp3 = -2; dryCold.extTemp = 0.5;
+            dryCold.extHum = 40;
+            check(ForecastModel.predict(dryCold, null).regime
+                    != ForecastModel.SNOW,
+                    "v4.6 nieve exige humedad");
+            ForecastModel.Learning lp = new ForecastModel.Learning();
+            lp.bias[ForecastModel.STABLE_COLD] = 0.015;
+            ForecastModel.Learning lp2 =
+                    ForecastModel.Learning.decode(lp.encode());
+            check(Math.abs(lp2.bias[ForecastModel.STABLE_COLD]
+                    - 0.015) < 0.001,
+                    "v4.6 sesgo no se cuantiza a 0,1 al persistir");
+            check(IceAlert.reason(true, 3.4, 0.0)
+                    .contains("histéresis"),
+                    "v4.6 hielo histéresis con motivo veraz");
+            // Archivo grande: inputAt sigue siendo rapido/correcto
+            ForecastModel.SeriesData big = series(24 * 365 * 3,
+                    1015, 0.001, 8, 70, 0);
+            long bt = big.tMin[big.n - 1];
+            ForecastModel.Input bi = ForecastModel.inputAt(big, bt);
+            check(!Double.isNaN(bi.seaPressure)
+                    && bi.pressureAgeMin == 0,
+                    "v4.6 prevision con archivo grande (3 anos)");
+            // No entrenar con futuro
+            ForecastModel.Learning lf = new ForecastModel.Learning();
+            int trainedFuture = lf.trainRetrospective(big, 1500,
+                    big.tMin[100]);
+            check(lf.processedThroughMin <= big.tMin[100] - 720
+                    || trainedFuture == 0,
+                    "v4.6 no entrenar con futuro");
+        }
+
+
+        // ---- v4.7 L1/L2 ----
+        {
+            // L2: muestra futura t+30 no cambia la tendencia en t
+            ForecastModel.SeriesData d47 = series(72, 1010, 0.1, 8, 60, 0);
+            long t47 = d47.tMin[48];
+            ForecastModel.Input before47 = ForecastModel.inputAt(d47, t47);
+            // anadir futuro dentro de la serie: pisar t+60 con salto
+            d47.sea[49] += 20; d47.home[49] += 20; d47.hum[49] = 99;
+            ForecastModel.Input after47 = ForecastModel.inputAt(d47, t47);
+            check(before47.dp6 == after47.dp6
+                    && before47.dp3 == after47.dp3
+                    && before47.seaPressure == after47.seaPressure,
+                    "v4.7 L2 tendencia sin fuga de futuro (+60min)");
+            // L1: hueco permanente antiguo no mata el aprendizaje
+            ForecastModel.SeriesData g47 = series(24 * 40, 1015, 0.01,
+                    8, 60, 0);
+            // hueco de resultado al principio: NaN temp/hum dias 2-4
+            for (int i = 48; i < 120; i++) {
+                g47.temp[i] = Double.NaN; g47.hum[i] = Double.NaN;
+            }
+            ForecastModel.Learning lg = new ForecastModel.Learning();
+            long now47 = g47.tMin[g47.n - 1];
+            int trained47 = lg.trainRetrospective(g47, 1500, now47);
+            check(lg.processedThroughMin > g47.tMin[48]
+                    && trained47 > 0,
+                    "v4.7 L1 hueco permanente saltado, aprendizaje sigue");
+        }
 
         System.out.println("TestForecast: " + checks + " comprobaciones OK");
     }

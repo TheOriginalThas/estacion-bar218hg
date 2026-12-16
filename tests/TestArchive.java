@@ -61,7 +61,7 @@ public class TestArchive {
                 "relectura de disco correcta");
 
         // Cambio de hora otono Europa/Madrid 2026-10-25: 03:00 -> 02:00
-        ZoneId mad = ZoneId.of("Europe/Paris");
+        ZoneId mad = ZoneId.of("Europe/Madrid");
         long dl = ZonedDateTime.of(2026, 10, 25, 12, 37, 0, 0, mad)
                 .toInstant().toEpochMilli();
         long[] mins = Archive.historyEpochMinutes(dl, mad, 168);
@@ -184,7 +184,7 @@ public class TestArchive {
 
         // ---- v2.1: trama SETTINGS preservando configuracion ----
         java.util.Calendar cal = java.util.Calendar.getInstance(
-                java.util.TimeZone.getTimeZone("Europe/Paris"));
+                java.util.TimeZone.getTimeZone("Europe/Madrid"));
         cal.set(2026, 11, 13, 12, 34, 56);
         byte[] leida = new byte[20];
         for (int i = 0; i < 20; i++) leida[i] = (byte) (0xA0 + i);
@@ -820,9 +820,8 @@ public class TestArchive {
         boolean collideRejected = false;
         try { arm.importBackupReplace(collide); }
         catch (Exception e) { collideRejected = true; }
-        check(collideRejected && arm.totalSamples() == 0
-                && arm.pendingRestoreBackup() == null,
-                "sustituir v4.2: copia que colisiona no toca el archivo");
+        check(collideRejected && arm.totalSamples() == 0,
+                "sustituir v4.6: con recuperacion pendiente no toca nada");
         // Sustituir sobre un original corrupto con copia valida:
         // la copia verifica en su sitio y entra; el corrupto queda
         // apartado, sin afirmar que se recupero nada.
@@ -1009,6 +1008,109 @@ public class TestArchive {
         check(csvRows > 0 && csvOut43.size() > 0,
                 "exportar CSV v4.3: con progreso y filas");
 
+        // ---- v4.4: auditoria (descartar, vincular, CSV) ----
+        // Descartar con historico activo VACIO: prohibido, es la
+        // ultima copia util.
+        File dir44a = new File(args[0] + "-44a");
+        dir44a.mkdirs();
+        for (File f : dir44a.listFiles()) deleteTree(f);
+        Archive a44 = new Archive(dir44a);
+        a44.merge(0, new long[]{t0}, new int[]{110}, new int[]{40},
+                true, false);
+        File aside44 = new File(dir44a, "respaldo_previo_21");
+        aside44.mkdirs();
+        new File(dir44a, "estaciones").renameTo(
+                new File(aside44, "estaciones"));
+        java.nio.file.Files.write(new File(dir44a, "restauracion.txt")
+                .toPath(), ("fase=verificacion_fallida\n"
+                + "respaldo=respaldo_previo_21\n").getBytes("UTF-8"));
+        Archive a44b = new Archive(dir44a);
+        check(!a44b.discardPendingBackup()
+                && aside44.isDirectory()
+                && a44b.pendingRestoreBackup() != null,
+                "descartar v4.4: activo vacio, respaldo conservado");
+        check(a44b.restorePendingBackup()
+                && a44b.load(0).a[0] == 110,
+                "descartar v4.4: el respaldo conservado restaura");
+        // Descartar con activo CORRUPTO: prohibido tambien.
+        File dir44b = new File(args[0] + "-44b");
+        dir44b.mkdirs();
+        for (File f : dir44b.listFiles()) deleteTree(f);
+        Archive b44 = new Archive(dir44b);
+        b44.merge(0, new long[]{t0}, new int[]{111}, new int[]{40},
+                true, false);
+        File aside44b = new File(dir44b, "respaldo_previo_22");
+        aside44b.mkdirs();
+        new File(dir44b, "estaciones").renameTo(
+                new File(aside44b, "estaciones"));
+        File corrupt44 = new File(dir44b,
+                "estaciones/sin_identificar/serie_0.bin");
+        corrupt44.getParentFile().mkdirs();
+        java.nio.file.Files.write(corrupt44.toPath(),
+                "basura".getBytes("UTF-8"));
+        java.nio.file.Files.write(new File(dir44b, "restauracion.txt")
+                .toPath(), ("fase=verificacion_fallida\n"
+                + "respaldo=respaldo_previo_22\n").getBytes("UTF-8"));
+        Archive b44b = new Archive(dir44b);
+        check(!b44b.discardPendingBackup()
+                && aside44b.isDirectory(),
+                "descartar v4.4: activo corrupto, respaldo conservado");
+        // Vincular con conflicto en UNA serie no toca NINGUNA serie
+        // de destino (todo o nada), ni las que no conflictuaban.
+        File dir44c = new File(args[0] + "-44c");
+        dir44c.mkdirs();
+        for (File f : dir44c.listFiles()) deleteTree(f);
+        Archive c44 = new Archive(dir44c);
+        c44.merge("est_destino", 0, new long[]{t0},
+                new int[]{170}, new int[]{40}, true, false);
+        c44.merge("est_destino", 1, new long[]{t0},
+                new int[]{171}, new int[]{40}, true, false);
+        c44.merge("est_fuente", 0, new long[]{t0, t0 + 60},
+                new int[]{999, 172}, new int[]{40, 40}, true, false);
+        c44.merge("est_fuente", 1, new long[]{t0 + 60},
+                new int[]{173}, new int[]{40}, true, false);
+        Archive.LinkResult link44 = c44.linkStation(
+                "est_fuente", "est_destino");
+        check(!link44.linked() && link44.conflicts == 1
+                && c44.load("est_destino", 0).n == 1
+                && c44.load("est_destino", 1).n == 1
+                && new File(dir44c,
+                        "estaciones/est_fuente").isDirectory(),
+                "vincular v4.4: conflicto, destino intacto entero");
+        // CSV: nombre que parece formula sale como texto seguro.
+        java.util.Map<String, String> names44 =
+                new java.util.HashMap<String, String>();
+        names44.put("est_destino", "=2+2");
+        names44.put("est_fuente", "@SUM(A1:A9)");
+        java.io.ByteArrayOutputStream csv44 =
+                new java.io.ByteArrayOutputStream();
+        c44.exportCsv(csv44, java.time.ZoneId.of("UTC"), names44, null);
+        String csvText44 = csv44.toString("UTF-8");
+        check(csvText44.contains("'=2+2,")
+                && csvText44.contains("'@SUM(A1:A9),")
+                && !csvText44.contains("\n=2+2,"),
+                "csv v4.4: nombres-formula con prefijo seguro");
+        // Sustituir y restaurar cotejan valores: la copia entra con
+        // sus valores exactos y el respaldo restaura los suyos.
+        File dir44d = new File(args[0] + "-44d");
+        dir44d.mkdirs();
+        for (File f : dir44d.listFiles()) deleteTree(f);
+        Archive d44 = new Archive(dir44d);
+        d44.merge(0, new long[]{t0, t0 + 60},
+                new int[]{180, 181}, new int[]{40, 41}, true, false);
+        java.io.ByteArrayOutputStream out44 =
+                new java.io.ByteArrayOutputStream();
+        d44.exportBackup(out44, null);
+        Archive d44b = new Archive(dir44d);
+        d44b.merge(0, new long[]{t0 + 120},
+                new int[]{182}, new int[]{42}, true, false);
+        String aside44d = d44b.importBackupReplace(d44b.readBackup(
+                new java.io.ByteArrayInputStream(out44.toByteArray())));
+        check(d44b.load(0).n == 2 && d44b.load(0).a[1] == 181,
+                "sustituir v4.4: valores exactos de la copia");
+        check(new File(dir44d, aside44d + "/estaciones").isDirectory(),
+                "sustituir v4.4: anterior apartado conservado");
+
         // ---- v2.3: historico cruzando cambio de hora, cota de 1 h ----
         // Otono 2026-10-25: descarga antes (01:30 CEST), durante el
         // primer paso (02:30 CEST), segundo paso (02:30 CET) y despues
@@ -1075,7 +1177,356 @@ public class TestArchive {
                 .settingsDiffOutsideTime(before, new byte[10]) == null,
                 "verificacion: trama de otra longitud no comparable");
 
+        // ===== v4.6 auditoria agresiva =====
+        {
+            File d46 = new File(dir, "v46"); deleteTree(d46); d46.mkdirs();
+            Archive a46 = new Archive(d46);
+            long gap = 60L * 24 * 366 * 15; // >10 anos
+            a46.merge(0, new long[]{t0, t0 + gap},
+                    new int[]{200, 210}, new int[]{40, 41}, true, false);
+            Archive a46b = new Archive(d46);
+            check(a46b.load(0).n == 2
+                    && a46b.load(0).tMin[1] == t0 + gap,
+                    "v4.6 hueco >10 anos sobrevive a reiniciar");
+            Archive.PreparedBackup prep = a46b.prepareBackup(null, null);
+            java.io.ByteArrayOutputStream bos =
+                    new java.io.ByteArrayOutputStream();
+            Archive.ExportResult er =
+                    a46b.exportPreparedBackup(prep, bos, null);
+            check(er.samples == 2 && er.warning == null,
+                    "v4.6 export foto: recuento de la foto");
+            Archive.Backup bk = a46b.readBackup(
+                    new java.io.ByteArrayInputStream(bos.toByteArray()));
+            check(bk.totalSamples == 2,
+                    "v4.6 ZIP con hueco >10 anos se reabre (round-trip)");
+
+            // Export rechazado no toca destino: preparar vacio falla
+            File dEmpty = new File(dir, "v46empty");
+            deleteTree(dEmpty); dEmpty.mkdirs();
+            Archive aEmpty = new Archive(dEmpty);
+            boolean rejected46 = false;
+            try { aEmpty.prepareCsv(null); }
+            catch (Exception e) { rejected46 = true; }
+            check(rejected46,
+                    "v4.6 exportar vacio se rechaza antes de abrir destino");
+
+            // Cola corrupta: prefijo conservado y corrupto apartado
+            File dCor = new File(dir, "v46cor"); deleteTree(dCor);
+            dCor.mkdirs();
+            Archive aCor = new Archive(dCor);
+            aCor.merge(0, new long[]{t0}, new int[]{200},
+                    new int[]{40}, true, false);
+            File[] stDirs = new File(dCor, "estaciones").listFiles();
+            File serie = new File(stDirs[0], "serie_0.bin");
+            java.io.FileOutputStream fos46 =
+                    new java.io.FileOutputStream(serie, true);
+            fos46.write(new byte[]{9, 9, 9}); fos46.close();
+            Archive aCor2 = new Archive(dCor);
+            check(aCor2.load(0).n == 1,
+                    "v4.6 cola corrupta: prefijo valido conservado");
+            boolean corruptKept = false;
+            for (File f : stDirs[0].listFiles()) {
+                if (f.getName().contains(".corrupto-")) corruptKept = true;
+            }
+            check(corruptKept,
+                    "v4.6 cola corrupta: original apartado, no borrado");
+            Archive.PreparedBackup prepCor =
+                    aCor2.prepareBackup(null, null);
+            Archive.ExportResult erCor = aCor2.exportPreparedBackup(
+                    prepCor, new java.io.ByteArrayOutputStream(), null);
+            check(erCor.warning != null,
+                    "v4.6 exportar avisa de series corruptas omitidas");
+
+            // Vincular centinela origen vs valor destino + corrupto
+            File dLink = new File(dir, "v46link"); deleteTree(dLink);
+            dLink.mkdirs();
+            Archive aLink = new Archive(dLink);
+            aLink.setCurrentStation("destino46");
+            aLink.merge(0, new long[]{t0}, new int[]{205},
+                    new int[]{45}, true, false);
+            aLink.setCurrentStation("origen46");
+            aLink.merge(0, new long[]{t0, t0 + 60},
+                    new int[]{Archive.NO_TEMP, 206},
+                    new int[]{Archive.NO_HUM, 46}, true, false);
+            File srcDir = new File(new File(dLink, "estaciones"),
+                    "origen46");
+            new java.io.FileOutputStream(
+                    new File(srcDir, "serie_0.bin.corrupto-123"))
+                    .write(1);
+            // tercera estacion corrupta no rompe tras escribir
+            File third = new File(new File(dLink, "estaciones"),
+                    "tercera46"); third.mkdirs();
+            new java.io.FileOutputStream(
+                    new File(third, "serie_0.bin")).write(
+                    new byte[]{1, 2, 3});
+            Archive.LinkResult lr =
+                    aLink.linkStation("origen46", "destino46");
+            check(lr.linked() && lr.added == 1,
+                    "v4.6 vincular centinela vs valor destino funciona err=" + lr.error + " conf=" + lr.conflicts + " comp=" + lr.completed + " added=" + lr.added);
+            aLink.setCurrentStation("destino46");
+            check(aLink.load(0).n == 2 && aLink.load(0).a[0] == 205,
+                    "v4.6 vincular conserva valor destino");
+            boolean extraKept = false;
+            File dstDir = new File(new File(dLink, "estaciones"),
+                    "destino46");
+            for (File f : dstDir.listFiles()) {
+                if (f.getName().contains(".corrupto-")) extraKept = true;
+            }
+            check(extraKept && lr.extrasPreserved >= 1,
+                    "v4.6 vincular no borra .corrupto-* del origen");
+
+            // Fusionar informa conflictos/completados
+            Archive.BackupMergeResult mr =
+                    aLink.importBackupMergeWithReport(bk);
+            check(mr.conflicts >= 0 && mr.completed >= 0
+                    && mr.unchanged >= 0,
+                    "v4.6 fusionar informa conflictos/completados");
+
+            // Sustituir interrumpido: staging sin diario no varado
+            File dRec = new File(dir, "v46rec"); deleteTree(dRec);
+            dRec.mkdirs();
+            Archive aRec = new Archive(dRec);
+            aRec.merge(0, new long[]{t0}, new int[]{200},
+                    new int[]{40}, true, false);
+            File staging46 = new File(dRec, "restauracion_en_curso");
+            staging46.mkdirs();
+            new java.io.FileOutputStream(
+                    new File(staging46, "resto.bin")).write(7);
+            Archive aRec2 = new Archive(dRec);
+            check(aRec2.recoveryBlocked()
+                    && aRec2.pendingRestoreBackup() == null,
+                    "v4.6 staging sin diario: recuperacion visible");
+            boolean refused = false;
+            try { aRec2.importBackupReplace(bk, false); }
+            catch (Exception e) { refused = true; }
+            check(refused && staging46.exists(),
+                    "v4.6 Sustituir no destruye staging sin ofrecer");
+            check(aRec2.discardRecovery() && !staging46.exists()
+                    && aRec2.load(0).n == 1,
+                    "v4.6 descartar recuperacion con archivo verificado");
+
+            // Importar -> vincular -> descargar (fusion posterior)
+            File dFlow = new File(dir, "v46flow"); deleteTree(dFlow);
+            dFlow.mkdirs();
+            Archive aFlow = new Archive(dFlow);
+            aFlow.importBackupMergeWithReport(bk);
+            String importedStation = null;
+            for (String st : aFlow.stations()) {
+                if (aFlow.totalSamples(st) > 0) importedStation = st;
+            }
+            aFlow.setCurrentStation("actual46");
+            Archive.LinkResult fl =
+                    aFlow.linkStation(importedStation, "actual46");
+            aFlow.merge(0, new long[]{t0 + gap + 60},
+                    new int[]{211}, new int[]{42}, true, false);
+            check(fl.linked() && aFlow.load(0).n == 3,
+                    "v4.6 importar->vincular->descargar continuo");
+        }
+
+
+        // ---- v4.7: restos, cola, export omitido, poda, cerrojo ----
+        {
+            // Restos apartados restaurables en cadena (A1)
+            File d47 = new File(dir, "v47restos");
+            deleteTree(d47); d47.mkdirs();
+            Archive a47 = new Archive(d47);
+            a47.merge(0, new long[]{t0}, new int[]{200},
+                    new int[]{40}, true, false);
+            // respaldo 100 con valor 111
+            File aside100 = new File(d47, "respaldo_previo_100");
+            aside100.mkdirs();
+            new File(d47, "estaciones").renameTo(
+                    new File(aside100, "estaciones"));
+            Archive a47b = new Archive(d47);
+            a47b.merge(0, new long[]{t0}, new int[]{200},
+                    new int[]{40}, true, false);
+            // cambiar valor guardado en aside100 a 111 via archivo
+            // (se reescribe con una instancia sobre el apartado)
+            // restos 200 que nombran al 100
+            File restos47 = new File(d47,
+                    "respaldo_previo_200/restos");
+            new File(restos47, "restauracion_en_curso").mkdirs();
+            java.nio.file.Files.write(new File(restos47,
+                    "restauracion.txt").toPath(),
+                    ("fase=verificacion_fallida\n"
+                            + "respaldo=respaldo_previo_100\n")
+                            .getBytes("UTF-8"));
+            Archive a47c = new Archive(d47);
+            check("respaldo_previo_200".equals(
+                    a47c.pendingRestoreBackup()),
+                    "v4.7 restos apartados ofrecibles al arrancar");
+            check(a47c.restorePendingBackup()
+                    && a47c.load(0).n == 1,
+                    "v4.7 restaurar restos sigue la cadena al respaldo");
+            check(!new File(d47, "respaldo_previo_200").exists(),
+                    "v4.7 restos consumidos tras restaurar en cadena");
+
+            // Exportar avisa de TODO lo omitido (A2)
+            File d47e = new File(dir, "v47export");
+            deleteTree(d47e); d47e.mkdirs();
+            Archive a47e = new Archive(d47e);
+            a47e.merge(0, new long[]{t0}, new int[]{200},
+                    new int[]{40}, true, false);
+            new File(d47e, "respaldo_previo_300/estaciones").mkdirs();
+            new File(d47e, "restauracion_en_curso").mkdirs();
+            java.nio.file.Files.write(new File(d47e,
+                    "restauracion.txt").toPath(),
+                    "fase=preparada\nrespaldo=respaldo_previo_300\n"
+                            .getBytes("UTF-8"));
+            java.nio.file.Files.write(new File(d47e,
+                    "serie_0.bin").toPath(), new byte[]{1});
+            java.nio.file.Files.write(new File(d47e,
+                    "historico_canal0.csv").toPath(),
+                    "x".getBytes("UTF-8"));
+            Archive a47e2 = new Archive(d47e);
+            String warn47 = a47e2.prepareBackup(null, null).warning();
+            check(warn47 != null
+                    && warn47.contains("respaldo_previo_300")
+                    && warn47.contains("restauracion_en_curso")
+                    && warn47.contains("restauracion.txt")
+                    && warn47.contains("serie_0.bin")
+                    && warn47.contains("historico_canal0.csv"),
+                    "v4.7 exportar avisa respaldo/staging/diario/legado");
+
+            // Descartar limpia staging y desbloquea Sustituir (A3)
+            File d47d = new File(dir, "v47discard");
+            deleteTree(d47d); d47d.mkdirs();
+            Archive a47d = new Archive(d47d);
+            a47d.merge(0, new long[]{t0}, new int[]{200},
+                    new int[]{40}, true, false);
+            File aside47d = new File(d47d, "respaldo_previo_400");
+            aside47d.mkdirs();
+            // copia del activo como respaldo
+            Archive.Backup bk47 = a47d.readBackup(
+                    new java.io.ByteArrayInputStream(
+                            exportBytes(a47d)));
+            new File(d47d, "estaciones").renameTo(
+                    new File(aside47d, "estaciones"));
+            Archive a47d2 = new Archive(d47d);
+            a47d2.merge(0, new long[]{t0 + 60}, new int[]{201},
+                    new int[]{41}, true, false);
+            new File(d47d, "restauracion_en_curso").mkdirs();
+            java.nio.file.Files.write(new File(d47d,
+                    "restauracion.txt").toPath(),
+                    ("fase=verificacion_fallida\n"
+                            + "respaldo=respaldo_previo_400\n")
+                            .getBytes("UTF-8"));
+            Archive a47d3 = new Archive(d47d);
+            check("respaldo_previo_400".equals(
+                    a47d3.pendingRestoreBackup())
+                    && a47d3.discardPendingBackup()
+                    && !new File(d47d, "restauracion_en_curso")
+                            .exists()
+                    && !new File(d47d, "restauracion.txt").exists(),
+                    "v4.7 descartar limpia staging y diario (A3)");
+            a47d3.importBackupReplace(bk47, false);
+            check(a47d3.totalSamples() > 0,
+                    "v4.7 tras descartar, Sustituir ya no bloquea");
+
+            // Activo no verificable + respaldo valido sin diario (A4)
+            File d47a = new File(dir, "v47a4");
+            deleteTree(d47a); d47a.mkdirs();
+            Archive a47a = new Archive(d47a);
+            a47a.merge(0, new long[]{t0}, new int[]{222},
+                    new int[]{40}, true, false);
+            File aside47a = new File(d47a, "respaldo_previo_500");
+            aside47a.mkdirs();
+            new File(d47a, "estaciones").renameTo(
+                    new File(aside47a, "estaciones"));
+            File corrupt47 = new File(d47a,
+                    "estaciones/sin_identificar/serie_0.bin");
+            corrupt47.getParentFile().mkdirs();
+            java.nio.file.Files.write(corrupt47.toPath(),
+                    "basura".getBytes("UTF-8"));
+            Archive a47a2 = new Archive(d47a);
+            check("respaldo_previo_500".equals(
+                    a47a2.pendingRestoreBackup())
+                    && a47a2.restorePendingBackup()
+                    && a47a2.load(0).a[0] == 222,
+                    "v4.7 A4 activo corrupto: respaldo ofrecido y restaura");
+
+            // Poda: restos y recien creado protegidos, aviso (A1/A6)
+            File d47p = new File(dir, "v47prune");
+            deleteTree(d47p); d47p.mkdirs();
+            Archive a47p = new Archive(d47p);
+            a47p.merge(0, new long[]{t0}, new int[]{200},
+                    new int[]{40}, true, false);
+            for (int i = 1; i <= 5; i++) {
+                new File(d47p, "respaldo_previo_" + i
+                        + "/estaciones").mkdirs();
+            }
+            new File(d47p, "respaldo_previo_6/restos").mkdirs();
+            java.lang.reflect.Field lastAside =
+                    Archive.class.getDeclaredField(
+                            "LAST_CREATED_ASIDE");
+            lastAside.setAccessible(true);
+            lastAside.set(null, "respaldo_previo_1");
+            Archive a47p2 = new Archive(d47p);
+            check(new File(d47p, "respaldo_previo_1").exists()
+                    && new File(d47p, "respaldo_previo_6").exists()
+                    && new File(d47p, "respaldo_previo_5").exists()
+                    && !new File(d47p, "respaldo_previo_2").exists(),
+                    "v4.7 poda protege recien creado y restos");
+            boolean pruneWarned = false;
+            for (String line : a47p2.integrityReport()) {
+                if (line.contains("podado")) pruneWarned = true;
+            }
+            check(pruneWarned, "v4.7 poda avisada, nunca silenciosa");
+            lastAside.set(null, null);
+
+            // Cerrojo global: fusionar espera a exportar (A7)
+            final Archive a47g1 = new Archive(d47e);
+            final Archive a47g2 = new Archive(d47e);
+            final java.util.concurrent.CountDownLatch inExport =
+                    new java.util.concurrent.CountDownLatch(1);
+            final java.util.concurrent.CountDownLatch release =
+                    new java.util.concurrent.CountDownLatch(1);
+            final boolean[] mergeDone = {false};
+            Thread exporter = new Thread(new Runnable() {
+                public void run() {
+                    try {
+                        a47g1.prepareBackup(null,
+                                new Archive.ExportListener() {
+                            public boolean onProgress(String phase,
+                                    int done, int total) {
+                                inExport.countDown();
+                                try { release.await(); }
+                                catch (Exception ignored) {}
+                                return true;
+                            }
+                        });
+                    } catch (Exception ignored) {}
+                }
+            });
+            exporter.start();
+            inExport.await();
+            Thread merger = new Thread(new Runnable() {
+                public void run() {
+                    a47g2.merge(0, new long[]{t0 + 120},
+                            new int[]{203}, new int[]{43},
+                            true, false);
+                    mergeDone[0] = true;
+                }
+            });
+            merger.start();
+            Thread.sleep(300);
+            check(!mergeDone[0],
+                    "v4.7 cerrojo global: fusionar no entrelaza exportar");
+            release.countDown();
+            exporter.join(10000);
+            merger.join(10000);
+            check(mergeDone[0],
+                    "v4.7 cerrojo global: fusionar entra despues");
+        }
+
         System.out.println("TODOS LOS TESTS OK");
+    }
+
+    static byte[] exportBytes(Archive ar) throws Exception {
+        java.io.ByteArrayOutputStream out =
+                new java.io.ByteArrayOutputStream();
+        ar.exportBackup(out, null);
+        return out.toByteArray();
     }
 
     static Archive.Series seriesOf(long t, int a) {

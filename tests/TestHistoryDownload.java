@@ -79,7 +79,7 @@ public class TestHistoryDownload {
     }
 
     public static void main(String[] args) throws Exception {
-        ZoneId mad = ZoneId.of("Europe/Paris");
+        ZoneId mad = ZoneId.of("Europe/Madrid");
         long downloadMs = ZonedDateTime.of(2026, 12, 14, 20, 57, 0, 0,
                 mad).toInstant().toEpochMilli();
         long[] allT = Archive.historyEpochMinutes(downloadMs, mad, 168);
@@ -255,6 +255,146 @@ public class TestHistoryDownload {
                 && !HistoryDownloadLogic.queueComplete(true, false, false, true)
                 && !HistoryDownloadLogic.queueComplete(false, false, false, false),
                 "v4.3: cola completa solo sin fallos ni sin guardar");
+
+        // v4.5 REGRESION + SIMULACION COMPLETA (diagnostico real
+        // 16/12/2026 14:37): Interior T/H llego entero (34/34,
+        // seq=70, start_hour descendentes) pero pedir presion y
+        // despues Exterior y Dormitorio devolvia «ya hay una
+        // peticion en curso». Se simula la cola entera de principio
+        // a fin con tramas como las del diagnostico: cada peticion
+        // se escribe, llega su rafaga completa y la siguiente debe
+        // poder pedirse sin restaurar en vivo entre canales.
+        HistoryRequestLogic.Gate gate = new HistoryRequestLogic.Gate();
+        check(!gate.begin(0, true),
+                "v4.5: historico espera a sincronizar la hora");
+        // Interior T/H (data_type 0), seq=70 como en el diagnostico.
+        History.Assembler simIn = new History.Assembler(0, true);
+        check(gate.begin(0, false) && !gate.begin(1, false),
+                "v4.5: segunda peticion bloqueada solo hasta escribir");
+        check(!gate.writeFinished(true, false)
+                        && gate.pendingDataType() < 0 && gate.modeActive(),
+                "v4.5: comando escrito libera la peticion, no la cola");
+        check(!gate.syncAllowed(false),
+                "v4.5: la hora sigue excluida durante la cola");
+        for (int j = 0; j < 34; j++) {
+            int start = ((70 - 5 * j) % 168 + 168) % 168;
+            simIn.onFrame(thFrame(0, start, 70, 21.0f, 45));
+        }
+        check(simIn.thComplete() && simIn.receivedThCount() == 168,
+                "simulacion: Interior T/H 34/34, 168/168 horas");
+        // Presion (data_type 1): el punto exacto del fallo.
+        check(gate.begin(Protocol.HISTORY_DATA_TYPE_PRESSURE, false),
+                "v4.5: tras Interior T/H se puede pedir la presion");
+        check(!gate.writeFinished(true, false),
+                "v4.5: comando de presion escrito");
+        for (int j = 0; j < 21; j++) {
+            int start = ((70 - 8 * j) % 168 + 168) % 168;
+            simIn.onFrame(pressureFrame(start, 70, 951.0f));
+        }
+        check(simIn.complete(null) && simIn.receivedPressureCount() == 168,
+                "simulacion: Interior completo con presion 168/168");
+        // Exterior (16) y Dormitorio (17), misma cola.
+        int[] simChannels = {16, 17};
+        String[] simNames = {"Exterior", "Dormitorio"};
+        for (int c = 0; c < simChannels.length; c++) {
+            History.Assembler sim = new History.Assembler(
+                    simChannels[c], false);
+            check(gate.begin(simChannels[c], false),
+                    "v4.5: la cola avanza a " + simNames[c]);
+            check(!gate.writeFinished(true, false),
+                    "v4.5: comando de " + simNames[c] + " escrito");
+            for (int j = 0; j < 34; j++) {
+                int start = ((70 - 5 * j) % 168 + 168) % 168;
+                sim.onFrame(thFrame(simChannels[c], start, 70,
+                        10.0f + c, 60));
+            }
+            check(sim.thComplete() && sim.receivedThCount() == 168,
+                    "simulacion: " + simNames[c] + " 34/34, 168/168");
+        }
+        gate.reset();
+        check(gate.syncAllowed(false) && !gate.modeActive(),
+                "v4.5: al terminar la cola la hora ya puede sincronizar");
+        // Fallo de escritura: un respaldo y, si tambien falla,
+        // la peticion se libera para el reintento.
+        check(gate.begin(0, false) && gate.writeFinished(false, false)
+                        && gate.pendingDataType() == 0
+                        && !gate.writeFinished(false, true)
+                        && gate.pendingDataType() < 0
+                        && gate.begin(0, false),
+                "v4.5: respaldo unico y reintento posible tras fallar");
+        gate.reset();
+
+        // ===== v4.6 gate token / cruce de hora / reintentos =====
+        {
+            HistoryRequestLogic.Gate g = new HistoryRequestLogic.Gate();
+            long tok1 = g.beginToken(0, false);
+            g.invalidatePending();
+            long tok2 = g.beginToken(3, false);
+            check(tok1 > 0 && tok2 > tok1
+                    && !g.writeFinished(tok1, false, false)
+                    && g.pendingDataType() == 3
+                    && g.isCurrent(tok2),
+                    "v4.6 callback viejo no libera peticion nueva");
+            check(!g.writeFinished(tok2, true, true)
+                    && g.pendingDataType() < 0,
+                    "v4.6 token actual si libera");
+
+            // Cola cruzando la hora: epoca nueva reinicia acumulador
+            History.Assembler asm = new History.Assembler(0, true);
+            long h0 = 1700000000000L / 3600000L * 3600000L;
+            asm.onFrame(thFrame(0, 100, 70, 20f, 50), h0 + 3590000L);
+            check(asm.framesTh == 1 && asm.thAnchorMs == h0 + 3590000L,
+                    "v4.6 ancla por canal/epoca recibida");
+            asm.onFrame(thFrame(0, 101, 71, 21f, 51), h0 + 3610000L);
+            check(asm.framesRestarted == 1 && asm.thSequence == 71
+                    && asm.framesTh == 1
+                    && asm.thAnchorMs == h0 + 3610000L,
+                    "v4.6 sequence nueva tras hora reinicia, no envenena");
+            String late = asm.onFrame(thFrame(0, 100, 70, 20f, 50),
+                    h0 + 3620000L);
+            check("invalid".equals(late) && asm.framesTh == 1,
+                    "v4.6 trama tardia vieja no mezcla ni rearman");
+            // Reintentos sin escribir no queman: shouldRetry con
+            // intento no incrementado sigue permitiendo reintento.
+            check(HistoryDownloadLogic.shouldRetry(false, 1, true),
+                    "v4.6 reintento sin escribir no quema intentos");
+
+            // v4.7 B1: reintentos sin escritura probada acotados
+            check(HistoryDownloadLogic.unprovenRetryAllowed(0)
+                    && HistoryDownloadLogic.unprovenRetryAllowed(
+                            HistoryDownloadLogic.MAX_UNPROVEN_RETRIES - 1)
+                    && !HistoryDownloadLogic.unprovenRetryAllowed(
+                            HistoryDownloadLogic.MAX_UNPROVEN_RETRIES),
+                    "v4.7 B1 reintento sin escritura acotado");
+            check(HistoryDownloadLogic.queueWaitAllowed(0)
+                    && !HistoryDownloadLogic.queueWaitAllowed(
+                            HistoryDownloadLogic.MAX_QUEUE_WAITS),
+                    "v4.7 B1 espera de cola acotada");
+            // v4.7 B4: ancla = escritura del comando, no 1a trama
+            History.Assembler a47 = new History.Assembler(0, true);
+            long cmd47 = 1797289200000L; // instante de escritura
+            a47.setCommandAnchor(0, cmd47);
+            a47.onFrame(thFrame(0, 100, 100, 20f, 50),
+                    cmd47 + 3600000L); // trama 1 h despues
+            check(a47.thAnchorMs == cmd47,
+                    "v4.7 B4 ancla a escritura, cruce de hora no +1h");
+            // v4.7 A5: CSV v1 con no parseables/conflictos contado
+            java.io.File csv47 = new java.io.File(
+                    System.getProperty("java.io.tmpdir"),
+                    "historico_canal0-v47.csv");
+            java.nio.file.Files.write(csv47.toPath(),
+                    ("# canal=0 descargado=1797289200000\n"
+                            + "pos,temp,hum,presion\n"
+                            + "0,20.0,50,1000.0\n"
+                            + "1,basura,50,\n"
+                            + "0,21.0,50,1000.0\n"
+                            + "999,20,50,\n").getBytes("UTF-8"));
+            History.Data d47 = History.loadFile(csv47, 0);
+            check(d47 != null && d47.parseProblems >= 2
+                    && d47.duplicateConflicts == 1,
+                    "v4.7 A5 CSV no parseable/conflicto contado, no borrable");
+            csv47.delete();
+        }
 
         System.out.println("TestHistoryDownload OK");
     }

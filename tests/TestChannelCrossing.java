@@ -144,7 +144,7 @@ public class TestChannelCrossing {
 
         // Corte quirurgico tras cambio de pilas: detectable a las
         // 16:20, importable desde las 17:00; antes no, sin pausa.
-        ZoneId mad = ZoneId.of("Europe/Paris");
+        ZoneId mad = ZoneId.of("Europe/Madrid");
         long detectMs = ZonedDateTime.of(2026, 12, 13, 16, 20, 0, 0,
                 mad).toInstant().toEpochMilli();
         long cutoff = HistoryGuard.historyCutoffMinute(detectMs);
