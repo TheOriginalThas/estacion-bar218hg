@@ -70,14 +70,19 @@ public class Archive {
     public static final int NO_PRESSURE = 32767;
     public static final String UNKNOWN_STATION = "sin_identificar";
     private static final int FORMAT_V2 = 2;
-    private static final long MAX_IMPORT_BYTES = 64L * 1024 * 1024;
-    private static final long MAX_IMPORT_ENTRY_BYTES = 16L * 1024 * 1024;
-    private static final long MAX_IMPORT_MANIFEST_BYTES = 64L * 1024;
-    private static final int MAX_IMPORT_STATIONS = 32;
-    // Coherente con la exportacion: manifiesto + 32 estaciones x 13 series.
-    private static final int MAX_IMPORT_ENTRIES =
-            1 + MAX_IMPORT_STATIONS * (SERIES_PRESSURE + 1);
-    private static final int MAX_IMPORT_SAMPLES = 2000000;
+    // Limites de copia, identicos al exportar y al importar (v4.1):
+    // la app nunca debe generar un ZIP que ella misma rechace.
+    private static final long MAX_BACKUP_BYTES = 64L * 1024 * 1024;
+    private static final long MAX_BACKUP_ENTRY_BYTES = 16L * 1024 * 1024;
+    private static final long MAX_BACKUP_MANIFEST_BYTES = 64L * 1024;
+    private static final int MAX_BACKUP_STATIONS = 32;
+    // Manifiesto + 32 estaciones x 13 series.
+    private static final int MAX_BACKUP_ENTRIES =
+            1 + MAX_BACKUP_STATIONS * (SERIES_PRESSURE + 1);
+    private static final int MAX_BACKUP_SAMPLES = 2000000;
+    // Respaldos previos que se conservan tras sustituir (v4.1): el
+    // mas reciente y uno mas, nunca una pila sin limite.
+    private static final int MAX_ASIDES_KEPT = 2;
 
     public static class Series {
         public long[] tMin = new long[0];
@@ -111,6 +116,10 @@ public class Archive {
     private final Map<String, Series> cache = new HashMap<String, Series>();
     private final List<String> integrity = new ArrayList<String>();
     private String lastWriteError = null;
+    // Respaldo previo pendiente de ofrecer/restaurar cuando una
+    // sustitucion no pudo verificarse (v4.1). Null si no hay nada
+    // pendiente: un respaldo antiguo a secas no resucita datos.
+    private String pendingAside = null;
 
     public Archive(File dir) {
         this.dir = dir;
@@ -339,6 +348,21 @@ public class Archive {
          *  archivo: ni nuevas ni conflicto. v3.3, para el resumen
          *  en lenguaje llano de la descarga. */
         public int unchanged = 0;
+        /** True solo si la serie fusionada quedo guardada en disco
+         *  (v4.1). Si es false, added/completed valen 0: no se
+         *  cuenta como guardado lo que no se guardo. */
+        public boolean written = true;
+        /** Motivo del fallo de escritura, si written es false. */
+        public String error = null;
+    }
+
+    /** Resultado de fusionar una copia entera (v4.1). */
+    public static class BackupMergeResult {
+        public int added = 0;
+        public int seriesOk = 0;
+        public int seriesFailed = 0;
+        public String firstError = null;
+        public boolean partial() { return seriesFailed > 0; }
     }
 
     /**
@@ -476,6 +500,14 @@ public class Archive {
             lastWriteError = "No se pudo guardar la serie " + series + " de "
                     + station + ": " + e.getMessage();
             integrity.add(lastWriteError);
+            // v4.1: contar solo lo que quedo guardado. La cache no
+            // se actualizo, asi que nada de esta fusion esta en el
+            // archivo: added/completed a cero y fallo visible.
+            result.written = false;
+            result.error = lastWriteError;
+            result.added = 0;
+            result.addedWithData = 0;
+            result.completed = 0;
         }
         return result;
     }
@@ -663,35 +695,79 @@ public class Archive {
                                          Map<String, String> stationNames)
             throws Exception {
         flush();
-        ZipOutputStream zip = new ZipOutputStream(out);
+        // v4.1: validar ANTES de escribir un solo byte, con los
+        // mismos limites que readBackup aplica al importar. Si el
+        // archivo los supera, no se exporta nada (nada de generar
+        // un ZIP que la propia app rechazaria al restaurarlo).
+        List<String> sts = stations();
         StringBuilder man = new StringBuilder();
         man.append("copia-archivo-bar218hg\nversion=1\n");
         man.append("exportado=").append(System.currentTimeMillis()).append('\n');
-        int count = 0;
-        List<String> sts = stations();
         for (String st : sts) {
             String name = stationNames != null ? stationNames.get(st) : null;
             man.append("estacion ").append(st);
             if (name != null) man.append(' ').append(name.replace('\n', ' '));
             man.append('\n');
         }
-        zip.putNextEntry(new ZipEntry("manifiesto.txt"));
-        zip.write(man.toString().getBytes("UTF-8"));
-        zip.closeEntry();
+        byte[] manifest = man.toString().getBytes("UTF-8");
+        if (manifest.length > MAX_BACKUP_MANIFEST_BYTES) {
+            throw new Exception("el manifiesto de la copia supera el "
+                    + "limite admitido; no se ha exportado nada");
+        }
+        List<String> entryNames = new ArrayList<String>();
+        List<byte[]> entryData = new ArrayList<byte[]>();
+        java.util.Set<String> stationsWithData =
+                new java.util.HashSet<String>();
+        long totalBytes = manifest.length;
+        long totalSamples = 0;
         for (String st : sts) {
-            for (int s = 0; s <= SERIES_PRESSURE; s++) {
-                Series v = load(st, s);
+            for (int ser = 0; ser <= SERIES_PRESSURE; ser++) {
+                Series v = load(st, ser);
                 if (v.n == 0) continue;
-                zip.putNextEntry(new ZipEntry(
-                        "estaciones/" + st + "/serie_" + s + ".bin"));
-                zip.write(encode(s, v));
-                zip.closeEntry();
-                count++;
+                stationsWithData.add(st);
+                if (stationsWithData.size() > MAX_BACKUP_STATIONS) {
+                    throw new Exception("el archivo tiene mas de "
+                            + MAX_BACKUP_STATIONS + " estaciones; "
+                            + "no se ha exportado nada");
+                }
+                totalSamples += v.n;
+                if (totalSamples > MAX_BACKUP_SAMPLES) {
+                    throw new Exception("el archivo supera las "
+                            + MAX_BACKUP_SAMPLES + " muestras que admite "
+                            + "una copia; no se ha exportado nada");
+                }
+                byte[] encoded = encode(ser, v);
+                if (encoded.length > MAX_BACKUP_ENTRY_BYTES) {
+                    throw new Exception("una serie supera el tamano "
+                            + "maximo por serie de una copia; "
+                            + "no se ha exportado nada");
+                }
+                totalBytes += encoded.length;
+                if (totalBytes > MAX_BACKUP_BYTES) {
+                    throw new Exception("el archivo supera el tamano "
+                            + "maximo de una copia; "
+                            + "no se ha exportado nada");
+                }
+                entryNames.add("estaciones/" + st + "/serie_" + ser + ".bin");
+                entryData.add(encoded);
             }
+        }
+        if (1 + entryNames.size() > MAX_BACKUP_ENTRIES) {
+            throw new Exception("el archivo tiene demasiadas series "
+                    + "para una copia; no se ha exportado nada");
+        }
+        ZipOutputStream zip = new ZipOutputStream(out);
+        zip.putNextEntry(new ZipEntry("manifiesto.txt"));
+        zip.write(manifest);
+        zip.closeEntry();
+        for (int i = 0; i < entryNames.size(); i++) {
+            zip.putNextEntry(new ZipEntry(entryNames.get(i)));
+            zip.write(entryData.get(i));
+            zip.closeEntry();
         }
         zip.finish();
         zip.flush();
-        return count;
+        return entryNames.size();
     }
 
     /** Copia leida y validada, aun sin aplicar. */
@@ -732,7 +808,7 @@ public class Archive {
         java.util.regex.Pattern seriesName = java.util.regex.Pattern
                 .compile("^estaciones/([a-z0-9_]{1,32})/serie_([0-9]{1,2})\\.bin$");
         while ((entry = zip.getNextEntry()) != null) {
-            if (++entries > MAX_IMPORT_ENTRIES) {
+            if (++entries > MAX_BACKUP_ENTRIES) {
                 throw new Exception("la copia tiene demasiadas entradas");
             }
             String name = entry.getName();
@@ -756,14 +832,14 @@ public class Archive {
                     throw new Exception("serie repetida en la copia: " + name);
                 }
                 if (existing == null
-                        && backup.data.size() >= MAX_IMPORT_STATIONS) {
+                        && backup.data.size() >= MAX_BACKUP_STATIONS) {
                     throw new Exception("la copia tiene demasiadas estaciones");
                 }
             } else {
                 throw new Exception("entrada no admitida en la copia: " + name);
             }
-            long entryLimit = isManifest ? MAX_IMPORT_MANIFEST_BYTES
-                    : MAX_IMPORT_ENTRY_BYTES;
+            long entryLimit = isManifest ? MAX_BACKUP_MANIFEST_BYTES
+                    : MAX_BACKUP_ENTRY_BYTES;
             if (entry.getSize() > entryLimit) {
                 throw new Exception("entrada demasiado grande en la copia: " + name);
             }
@@ -776,7 +852,7 @@ public class Archive {
                 if (entryBytes > entryLimit) {
                     throw new Exception("entrada demasiado grande en la copia: " + name);
                 }
-                if (total > MAX_IMPORT_BYTES) {
+                if (total > MAX_BACKUP_BYTES) {
                     throw new Exception("la copia supera el tamano maximo admitido");
                 }
                 data.write(buf, 0, r);
@@ -791,7 +867,7 @@ public class Archive {
                     if (line.startsWith("estacion ")) {
                         String rest = line.substring(9).trim();
                         int sp = rest.indexOf(' ');
-                        if (sp > 0 && backup.names.size() < MAX_IMPORT_STATIONS) {
+                        if (sp > 0 && backup.names.size() < MAX_BACKUP_STATIONS) {
                             backup.names.put(sanitizeStation(rest.substring(0, sp)),
                                     rest.substring(sp + 1));
                         }
@@ -804,7 +880,7 @@ public class Archive {
                 throw new Exception("serie corrupta en la copia: " + name
                         + (d.problem != null ? " (" + d.problem + ")" : ""));
             }
-            if (backup.totalSamples + d.series.n > MAX_IMPORT_SAMPLES) {
+            if (backup.totalSamples + d.series.n > MAX_BACKUP_SAMPLES) {
                 throw new Exception("la copia tiene demasiadas muestras");
             }
             Map<Integer, Series> bySeries = backup.data.get(station);
@@ -824,15 +900,33 @@ public class Archive {
         return backup;
     }
 
-    /** Fusiona la copia con el archivo actual, sin duplicar. */
+    /** Fusiona la copia con el archivo actual, sin duplicar.
+     *  Devuelve solo las muestras que quedaron guardadas. */
     public synchronized int importBackupMerge(Backup backup) {
-        int added = 0;
+        return importBackupMergeWithReport(backup).added;
+    }
+
+    /** Como importBackupMerge, avisando si la fusion fue parcial
+     *  porque alguna serie no se pudo guardar (v4.1). */
+    public synchronized BackupMergeResult importBackupMergeWithReport(
+            Backup backup) {
+        BackupMergeResult result = new BackupMergeResult();
         for (Map.Entry<String, Map<Integer, Series>> e : backup.data.entrySet()) {
             for (Map.Entry<Integer, Series> se : e.getValue().entrySet()) {
-                added += mergeSeries(e.getKey(), se.getKey(), se.getValue(), false);
+                MergeResult r = mergeSeriesWithReport(
+                        e.getKey(), se.getKey(), se.getValue(), false);
+                if (r.written) {
+                    result.added += r.added;
+                    result.seriesOk++;
+                } else {
+                    result.seriesFailed++;
+                    if (result.firstError == null) {
+                        result.firstError = r.error;
+                    }
+                }
             }
         }
-        return added;
+        return result;
     }
 
     /**
@@ -855,6 +949,7 @@ public class Archive {
         File journal = journalFile();
         deleteTree(staging);
         journal.delete();
+        pendingAside = null;
         String asideName = "respaldo_previo_" + System.currentTimeMillis();
         File aside = new File(dir, asideName);
         // 1) Preparar y comprobar la copia entera, sin tocar el archivo.
@@ -892,6 +987,7 @@ public class Archive {
         // 2) Apartar el archivo actual.
         File sd = stationsDir();
         boolean hadCurrent = sd.exists();
+        int originalSamples = hadCurrent ? verifyTree(sd) : 0;
         if (hadCurrent) {
             aside.mkdirs();
             if (!sd.renameTo(new File(aside, "estaciones"))) {
@@ -903,25 +999,167 @@ public class Archive {
             syncDir(dir);
         }
         writeJournal("apartado", asideName);
-        // 3) Poner el preparado en su sitio (renombrado atomico).
-        if (!new File(staging, "estaciones").renameTo(sd)) {
-            // Volver atras: restaurar el apartado.
-            if (hadCurrent) {
-                new File(aside, "estaciones").renameTo(sd);
+        // 3) Poner el preparado en su sitio y VERIFICARLO en su
+        // sitio (v4.1): no se da por bueno, ni se dice que el
+        // original se recupero, sin comprobarlo en disco. El
+        // respaldo se conserva hasta que la verificacion pasa.
+        boolean placed = new File(staging, "estaciones").renameTo(sd);
+        syncDir(dir);
+        if (placed && verifyTree(sd) == backup.totalSamples) {
+            writeJournal("hecha", asideName);
+            deleteTree(staging);
+            journal.delete();
+            syncDir(dir);
+            cache.clear();
+            pruneAsides();
+            return asideName;
+        }
+        // No se pudo poner o no verifica: volver atras, comprobando.
+        boolean restored = false;
+        if (placed) {
+            File failed = new File(staging, "estaciones_fallidas");
+            deleteTree(failed);
+            if (!sd.renameTo(failed)) {
+                // No se puede ni apartar lo fallido: conservar
+                // diario y respaldo y ofrecer restaurarlo.
+                writeJournal("verificacion_fallida", asideName);
+                pendingAside = hadCurrent ? asideName : null;
+                cache.clear();
+                throw new Exception("la copia no verifico en su sitio "
+                        + "y no se pudo deshacer el cambio; tu archivo "
+                        + "anterior se conserva apartado y la app te "
+                        + "ofrecera restaurarlo");
             }
+            syncDir(dir);
+        }
+        if (hadCurrent
+                && new File(aside, "estaciones").renameTo(sd)) {
+            syncDir(dir);
+            restored = originalSamples < 0
+                    || verifyTree(sd) == originalSamples;
+        } else if (!hadCurrent) {
+            restored = true;
+        }
+        cache.clear();
+        if (restored) {
             deleteTree(staging);
             journal.delete();
             syncDir(dir);
             throw new Exception("no se pudo poner la copia en su sitio; "
-                    + "se ha restaurado el archivo anterior");
+                    + "se ha restaurado y verificado el archivo anterior");
+        }
+        // Ni la copia ni el original verifican: no afirmar nada.
+        // Diario y respaldo quedan, y se ofrece restaurarlo.
+        writeJournal("verificacion_fallida", asideName);
+        pendingAside = hadCurrent ? asideName : null;
+        throw new Exception("la copia no verifico y el archivo anterior "
+                + "no se pudo restaurar automaticamente; se conserva "
+                + "apartado y la app te ofrecera restaurarlo");
+    }
+
+    /** Nombre del respaldo previo pendiente de restaurar, o null. */
+    public synchronized String pendingRestoreBackup() {
+        return pendingAside;
+    }
+
+    /**
+     * Restaura el respaldo pendiente (v4.1), verificando en disco
+     * antes de darlo por bueno. Lo que hubiera en su sitio se
+     * aparta primero; si la restauracion no verifica, se vuelve
+     * atras y el respaldo sigue pendiente.
+     */
+    public synchronized boolean restorePendingBackup() {
+        if (pendingAside == null) return false;
+        File aside = new File(dir, pendingAside);
+        File asideStations = new File(aside, "estaciones");
+        if (!asideStations.isDirectory()) return false;
+        int expected = verifyTree(asideStations);
+        if (expected < 0) return false;
+        File sd = stationsDir();
+        File staging = stagingDir();
+        deleteTree(staging);
+        staging.mkdirs();
+        File displaced = new File(staging, "estaciones_desplazadas");
+        boolean hadCurrent = sd.exists();
+        if (hadCurrent && !sd.renameTo(displaced)) return false;
+        if (!asideStations.renameTo(sd)
+                || verifyTree(sd) != expected) {
+            // Deshacer: fuera lo restaurado a medias, vuelta lo anterior.
+            deleteTree(sd);
+            if (hadCurrent) displaced.renameTo(sd);
+            syncDir(dir);
+            cache.clear();
+            return false;
         }
         syncDir(dir);
-        writeJournal("hecha", asideName);
         deleteTree(staging);
-        journal.delete();
-        syncDir(dir);
+        journalFile().delete();
+        pendingAside = null;
         cache.clear();
-        return asideName;
+        integrity.add("Archivo anterior restaurado y verificado ("
+                + expected + " muestras)");
+        pruneAsides();
+        return true;
+    }
+
+    /**
+     * Verifica un arbol estaciones/ en disco: cada serie decodifica
+     * limpia y entera. Devuelve el total de muestras, o -1 si algo
+     * no verifica. Un arbol ausente o sin series devuelve 0.
+     */
+    private int verifyTree(File stationsRoot) {
+        if (stationsRoot == null || !stationsRoot.isDirectory()) return 0;
+        int total = 0;
+        File[] kids = stationsRoot.listFiles();
+        if (kids == null) return 0;
+        for (File station : kids) {
+            if (!station.isDirectory()) continue;
+            File[] series = station.listFiles();
+            if (series == null) continue;
+            for (File f : series) {
+                String name = f.getName();
+                if (!name.startsWith("serie_")
+                        || !name.endsWith(".bin")) continue;
+                try {
+                    int ser = Integer.parseInt(name.substring(
+                            6, name.length() - 4));
+                    if (ser < 0 || ser > SERIES_PRESSURE) return -1;
+                    Decoded d = decode(readAll(f), ser);
+                    if (!d.headerOk || d.discardedBytes > 0) return -1;
+                    total += d.series.n;
+                } catch (Exception e) {
+                    return -1;
+                }
+            }
+        }
+        return total;
+    }
+
+    /** Poda los respaldos previos: quedan los mas recientes. */
+    private void pruneAsides() {
+        java.util.List<File> asides = new ArrayList<File>();
+        File[] kids = dir.listFiles();
+        if (kids != null) {
+            for (File k : kids) {
+                if (k.isDirectory()
+                        && k.getName().startsWith("respaldo_previo_")) {
+                    asides.add(k);
+                }
+            }
+        }
+        Collections.sort(asides, new java.util.Comparator<File>() {
+            public int compare(File x, File y) {
+                return y.getName().compareTo(x.getName());
+            }
+        });
+        for (int i = MAX_ASIDES_KEPT; i < asides.size(); i++) {
+            // Nunca podar el respaldo pendiente de restaurar.
+            if (pendingAside != null
+                    && pendingAside.equals(asides.get(i).getName())) {
+                continue;
+            }
+            deleteTree(asides.get(i));
+        }
     }
 
     private File stagingDir() {
@@ -968,20 +1206,22 @@ public class Archive {
             File staging = stagingDir();
             File journal = journalFile();
             if (!journal.exists()) {
+                // Sin diario no hubo sustitucion interrumpida que
+                // recuperar (v4.1): un archivo vacio es un archivo
+                // vacio, no se resucitan datos de un respaldo
+                // antiguo. El respaldo se conserva podado y solo
+                // se ofrece si el archivo esta vacio.
                 if (staging.exists()) deleteTree(staging);
                 if (!stationsHasData()) {
                     File newest = newestAside();
                     if (newest != null) {
-                        deleteTree(stationsDir());
-                        if (new File(newest, "estaciones")
-                                .renameTo(stationsDir())) {
-                            syncDir(dir);
-                            integrity.add("Restauracion interrumpida: "
-                                    + "archivo anterior recuperado de "
-                                    + newest.getName());
-                        }
+                        pendingAside = newest.getName();
+                        integrity.add("Archivo vacio con un respaldo "
+                                + "previo conservado (" + pendingAside
+                                + "); no se restaura solo, se ofrece");
                     }
                 }
+                pruneAsides();
                 return;
             }
             String phase = "", asideName = "";
@@ -996,47 +1236,64 @@ public class Archive {
                     && asideName.indexOf('/') < 0
                     && asideName.indexOf("..") < 0
                     ? new File(dir, asideName) : null;
-            boolean stagingComplete = new File(staging, "COMPLETA").exists()
-                    && new File(staging, "estaciones").isDirectory();
-            if (stationsHasData()) {
-                // O no habia empezado el cambio, o ya estaba hecho:
-                // el archivo en su sitio manda; limpiar restos.
+            boolean asideOk = aside != null
+                    && new File(aside, "estaciones").isDirectory();
+            if ("preparada".equals(phase)) {
+                // El cambio no habia empezado: manda el original.
                 deleteTree(staging);
                 journal.delete();
-                if ("apartado".equals(phase) || "hecha".equals(phase)) {
-                    integrity.add("Restauracion interrumpida ya aplicada; "
-                            + "restos limpiados");
-                } else {
-                    integrity.add("Restauracion interrumpida antes de "
-                            + "sustituir; archivo original intacto");
-                }
+                integrity.add("Restauracion interrumpida antes de "
+                        + "sustituir; archivo original intacto");
+                pruneAsides();
                 return;
             }
-            // Archivo vacio/ausente a mitad del cambio.
-            deleteTree(stationsDir());
-            if (stagingComplete
-                    && new File(staging, "estaciones")
-                            .renameTo(stationsDir())) {
-                integrity.add("Restauracion interrumpida completada al "
-                        + "arrancar con la copia ya verificada");
-            } else if (aside != null
-                    && new File(aside, "estaciones").isDirectory()
-                    && new File(aside, "estaciones")
-                            .renameTo(stationsDir())) {
-                integrity.add("Restauracion interrumpida: archivo "
-                        + "anterior recuperado de " + asideName);
-            } else {
-                File newest = newestAside();
-                if (newest != null
-                        && new File(newest, "estaciones")
-                                .renameTo(stationsDir())) {
-                    integrity.add("Restauracion interrumpida: archivo "
-                            + "anterior recuperado de " + newest.getName());
+            if (stationsHasData() && verifyTree(stationsDir()) >= 0) {
+                // Ya estaba aplicado y verifica en disco.
+                deleteTree(staging);
+                journal.delete();
+                integrity.add("Restauracion interrumpida ya aplicada "
+                        + "y verificada; restos limpiados");
+                pruneAsides();
+                return;
+            }
+            // A mitad del cambio, o lo que hay no verifica: completar
+            // con lo preparado si verifica, o restaurar el apartado
+            // verificandolo. Si nada verifica, diario y respaldo se
+            // conservan y se ofrece restaurarlo: no se afirma nada.
+            boolean stagingComplete = new File(staging, "COMPLETA").exists()
+                    && new File(staging, "estaciones").isDirectory()
+                    && verifyTree(new File(staging, "estaciones")) >= 0;
+            if (!stationsHasData() && stagingComplete) {
+                deleteTree(stationsDir());
+                int expected = verifyTree(new File(staging, "estaciones"));
+                if (new File(staging, "estaciones")
+                        .renameTo(stationsDir())
+                        && verifyTree(stationsDir()) == expected) {
+                    deleteTree(staging);
+                    journal.delete();
+                    syncDir(dir);
+                    integrity.add("Restauracion interrumpida completada "
+                            + "al arrancar y verificada");
+                    pruneAsides();
+                    return;
                 }
             }
-            deleteTree(staging);
-            journal.delete();
-            syncDir(dir);
+            if (asideOk) {
+                pendingAside = asideName;
+                if (!stationsHasData()
+                        && restorePendingBackup()) {
+                    integrity.add("Restauracion interrumpida: archivo "
+                            + "anterior recuperado y verificado de "
+                            + asideName);
+                    return;
+                }
+                integrity.add("Restauracion no verificada; el archivo "
+                        + "anterior se conserva en " + asideName
+                        + " y se ofrece restaurarlo");
+                return;
+            }
+            integrity.add("Restauracion interrumpida sin respaldo "
+                    + "utilizable; diario conservado");
         } catch (Exception e) {
             integrity.add("No se pudo comprobar una restauracion "
                     + "interrumpida: " + e.getMessage());

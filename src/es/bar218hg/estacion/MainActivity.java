@@ -388,6 +388,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
         setHistoryStatus(readyHistoryText(), false);
         refreshEditor(true);
         refreshDiag();
+        offerPendingRestore();
         ensurePermissions();
     }
 
@@ -1205,13 +1206,13 @@ public class MainActivity extends Activity implements BleManager.Listener {
         // v3.20: ancho acotado a la tarjeta; sin esto el TextView
         // era WRAP_CONTENT, el auto-ajuste no tenia limite contra
         // el que encoger y la linea desbordaba centrada por ambos
-        // lados («esconectado ... 40 datc» en el móvil de referencia).
+        // lados («esconectado ... 40 datc» en el movil de el usuario).
         batteryBannerText.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         // v3.21: margen claro a ambos lados (12 dp propios, ademas
         // de los 18 dp de la tarjeta) para que la linea no quede
-        // pegada a los bordes en el móvil de referencia.
+        // pegada a los bordes en el movil de el usuario.
         batteryBannerText.setPadding(dp(12), 0, dp(12), 0);
         batteryBannerText.setAutoSizeTextTypeUniformWithConfiguration(
                 9, 15, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
@@ -4306,6 +4307,44 @@ public class MainActivity extends Activity implements BleManager.Listener {
         }
     }
 
+    /**
+     * v4.1: si una sustitucion no pudo verificarse, el archivo
+     * anterior sigue apartado y se ofrece restaurarlo. Nunca se
+     * restaura solo ni se resucita un respaldo antiguo sin mas.
+     */
+    private void offerPendingRestore() {
+        final String pending = archive.pendingRestoreBackup();
+        if (pending == null) return;
+        new AlertDialog.Builder(this)
+                .setTitle("Archivo anterior conservado")
+                .setMessage("Una sustitución anterior no pudo "
+                        + "verificarse. Tu archivo anterior sigue "
+                        + "apartado dentro de la app. ¿Quieres "
+                        + "restaurarlo?")
+                .setNegativeButton("Ahora no", null)
+                .setPositiveButton("Restaurarlo",
+                        new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        if (archive.restorePendingBackup()) {
+                            toast("Archivo anterior restaurado "
+                                    + "y verificado.");
+                            onLog("Archivo anterior restaurado de "
+                                    + pending);
+                        } else {
+                            showMessage("No se pudo restaurar",
+                                    "El respaldo sigue conservado "
+                                    + "dentro de la app.");
+                            onLog("Restauracion del respaldo "
+                                    + "pendiente fallida");
+                        }
+                        refreshStationDropdown();
+                        refreshViewer();
+                        refreshLive();
+                    }
+                })
+                .show();
+    }
+
     private void confirmImport() {
         if (pendingBackup == null) return;
         new AlertDialog.Builder(this)
@@ -4343,10 +4382,21 @@ public class MainActivity extends Activity implements BleManager.Listener {
                         + "quedó apartado dentro de la app.";
                 onLog(result + " Apartado en " + aside);
             } else {
-                int added = archive.importBackupMerge(pendingBackup);
-                result = "Copia fusionada: " + added
-                        + " muestras nuevas.";
+                Archive.BackupMergeResult merged =
+                        archive.importBackupMergeWithReport(pendingBackup);
+                result = "Copia fusionada: " + merged.added
+                        + " muestras nuevas guardadas.";
                 onLog(result);
+                if (merged.partial()) {
+                    // v4.1: fusion parcial, aviso claro en pantalla.
+                    result = "Fusión parcial: " + merged.added
+                            + " muestras nuevas guardadas, pero "
+                            + merged.seriesFailed + " serie(s) no se "
+                            + "pudieron guardar.";
+                    onLog(result + " " + merged.firstError);
+                    showMessage("Fusión parcial", result
+                            + "\n\nMotivo: " + merged.firstError);
+                }
             }
             SharedPreferences.Editor ed =
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit();
