@@ -8,6 +8,38 @@ All notable changes to this project are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [3.28] - 2026-12-16
+
+### Añadido / Added
+
+- Selector en el histórico de presión: Estación, Nivel del mar
+  o Las dos, solo al elegir «Presión». La presión a nivel del
+  mar se calcula al mostrarla desde la presión archivada y la
+  altitud configurada, sin migrar el histórico existente; sin
+  altitud configurada se avisa en vez de inventar el valor. /
+  Pressure history selector: Station, Sea level or Both, shown
+  only when "Pressure" is selected. Sea-level pressure is
+  computed on display from the archived pressure and the
+  configured altitude, with no migration of the existing
+  archive; with no altitude configured it warns instead of
+  inventing a value.
+
+### Corregido / Fixed
+
+- El botón de altitud en Ajustes ya muestra el valor nuevo al
+  guardarlo o quitarlo, y una altitud no válida avisa en el
+  propio diálogo sin cerrarlo. Exportar e importar copias,
+  el selector de ficheros, los permisos y el Bluetooth
+  apagado también avisan en pantalla en vez de dejar solo
+  constancia en el diagnóstico; cada pestaña refresca sus
+  textos al entrar. / The altitude button in Settings now
+  shows the new value when saved or removed, and an invalid
+  altitude warns inside the dialog without closing it.
+  Backup export/import, the file picker, permissions and
+  Bluetooth being off also report on screen instead of only
+  in the diagnostic log; each tab refreshes its texts when
+  opened.
+
 ## [3.27] - 2026-12-16
 
 ### Añadido / Added
