@@ -714,8 +714,13 @@ public class Archive {
             throw new Exception("el manifiesto de la copia supera el "
                     + "limite admitido; no se ha exportado nada");
         }
-        List<String> entryNames = new ArrayList<String>();
-        List<byte[]> entryData = new ArrayList<byte[]>();
+        // v4.2: no se acumula la copia entera en memoria. Primera
+        // pasada: codificar serie a serie solo para medir y validar
+        // (cada byte[] se descarta); segunda pasada al escribir:
+        // volver a codificar y escribir serie a serie. Como mucho
+        // hay una serie codificada en memoria en cada momento.
+        List<String> entryStations = new ArrayList<String>();
+        List<Integer> entrySeries = new ArrayList<Integer>();
         java.util.Set<String> stationsWithData =
                 new java.util.HashSet<String>();
         long totalBytes = manifest.length;
@@ -748,26 +753,35 @@ public class Archive {
                             + "maximo de una copia; "
                             + "no se ha exportado nada");
                 }
-                entryNames.add("estaciones/" + st + "/serie_" + ser + ".bin");
-                entryData.add(encoded);
+                entryStations.add(st);
+                entrySeries.add(ser);
             }
         }
-        if (1 + entryNames.size() > MAX_BACKUP_ENTRIES) {
+        if (1 + entryStations.size() > MAX_BACKUP_ENTRIES) {
             throw new Exception("el archivo tiene demasiadas series "
                     + "para una copia; no se ha exportado nada");
+        }
+        if (entryStations.isEmpty() || totalSamples == 0) {
+            // v4.2: un ZIP sin series no se puede reabrir (la propia
+            // importacion lo rechaza); bloquear antes de escribir.
+            throw new Exception("el historico esta vacio; "
+                    + "no hay nada que exportar");
         }
         ZipOutputStream zip = new ZipOutputStream(out);
         zip.putNextEntry(new ZipEntry("manifiesto.txt"));
         zip.write(manifest);
         zip.closeEntry();
-        for (int i = 0; i < entryNames.size(); i++) {
-            zip.putNextEntry(new ZipEntry(entryNames.get(i)));
-            zip.write(entryData.get(i));
+        for (int i = 0; i < entryStations.size(); i++) {
+            int ser = entrySeries.get(i);
+            Series v = load(entryStations.get(i), ser);
+            zip.putNextEntry(new ZipEntry("estaciones/"
+                    + entryStations.get(i) + "/serie_" + ser + ".bin"));
+            zip.write(encode(ser, v));
             zip.closeEntry();
         }
         zip.finish();
         zip.flush();
-        return entryNames.size();
+        return entryStations.size();
     }
 
     /** Copia leida y validada, aun sin aplicar. */
@@ -860,7 +874,8 @@ public class Archive {
             if (isManifest) {
                 sawManifest = true;
                 String text = new String(data.toByteArray(), "UTF-8");
-                if (!text.startsWith("copia-archivo-bar218hg")) {
+                if (!text.startsWith("copia-archivo-bar218hg\n")
+                        && !text.equals("copia-archivo-bar218hg")) {
                     throw new Exception("el manifiesto no es de una copia BAR218HG");
                 }
                 for (String line : text.split("\n")) {
@@ -894,8 +909,8 @@ public class Archive {
         if (!sawManifest) {
             throw new Exception("no es una copia del archivo (falta el manifiesto)");
         }
-        if (backup.data.isEmpty()) {
-            throw new Exception("la copia no contiene ninguna serie");
+        if (backup.data.isEmpty() || backup.totalSamples == 0) {
+            throw new Exception("la copia no contiene ninguna muestra");
         }
         return backup;
     }
@@ -939,18 +954,33 @@ public class Archive {
      * recoverInterruptedRestore() completa el cambio o deja el
      * original intacto: nunca queda el historico vacio ni a medias.
      * Devuelve el nombre del respaldo previo.
+     *
+     * v4.2 (autoauditoria del area completa): ninguna afirmacion de
+     * «intacto» o «restaurado y verificado» sin verificar en disco;
+     * si algo no verifica se conservan AMBAS copias (la preparada en
+     * restauracion_en_curso/ y el archivo anterior apartado), queda
+     * el diario y el respaldo se ofrece al arrancar. Mientras haya
+     * un respaldo pendiente de restaurar no se permite otra
+     * sustitucion, para no destruir ninguna de las dos copias
+     * (fusionar sigue disponible).
      */
     public synchronized String importBackupReplace(Backup backup) throws Exception {
         flush();
-        if (backup == null || backup.data.isEmpty()) {
-            throw new Exception("la copia no contiene ninguna serie");
+        if (backup == null || backup.data.isEmpty()
+                || backup.totalSamples == 0) {
+            throw new Exception("la copia no contiene ninguna muestra");
+        }
+        if (pendingAside != null) {
+            throw new Exception("hay una sustitucion anterior sin "
+                    + "verificar y un archivo anterior conservado "
+                    + "pendiente de restaurar; restauralo primero "
+                    + "(fusionar sigue disponible). No se ha tocado nada");
         }
         File staging = stagingDir();
         File journal = journalFile();
         deleteTree(staging);
         journal.delete();
-        pendingAside = null;
-        String asideName = "respaldo_previo_" + System.currentTimeMillis();
+        String asideName = uniqueAsideName();
         File aside = new File(dir, asideName);
         // 1) Preparar y comprobar la copia entera, sin tocar el archivo.
         try {
@@ -972,7 +1002,9 @@ public class Archive {
                     stagedSamples += d.series.n;
                 }
             }
-            if (stagedSamples != backup.totalSamples) {
+            if (stagedSamples != backup.totalSamples
+                    || verifyTree(new File(staging, "estaciones"))
+                            != backup.totalSamples) {
                 throw new Exception("la copia preparada no verifica: muestras");
             }
             writeAtomic(new File(staging, "COMPLETA"),
@@ -983,8 +1015,15 @@ public class Archive {
             throw new Exception("no se pudo preparar la copia ("
                     + ex.getMessage() + "); no se ha sustituido nada");
         }
-        writeJournal("preparada", asideName);
-        // 2) Apartar el archivo actual.
+        try {
+            writeJournal("preparada", asideName);
+        } catch (Exception ex) {
+            deleteTree(staging);
+            throw new Exception("no se pudo escribir el diario de "
+                    + "restauracion (" + ex.getMessage()
+                    + "); no se ha sustituido nada");
+        }
+        // 2) Apartar el archivo actual, sabiendo antes si verifica.
         File sd = stationsDir();
         boolean hadCurrent = sd.exists();
         int originalSamples = hadCurrent ? verifyTree(sd) : 0;
@@ -998,15 +1037,15 @@ public class Archive {
             }
             syncDir(dir);
         }
-        writeJournal("apartado", asideName);
-        // 3) Poner el preparado en su sitio y VERIFICARLO en su
-        // sitio (v4.1): no se da por bueno, ni se dice que el
-        // original se recupero, sin comprobarlo en disco. El
-        // respaldo se conserva hasta que la verificacion pasa.
+        // Si este diario no se puede escribir, el de «preparada» con
+        // el original ya apartado lo resuelve la recuperacion al
+        // arrancar conservando ambas copias y ofreciendo el respaldo.
+        try { writeJournal("apartado", asideName); } catch (Exception ignored) {}
+        // 3) Poner el preparado en su sitio y VERIFICARLO en su sitio.
         boolean placed = new File(staging, "estaciones").renameTo(sd);
         syncDir(dir);
         if (placed && verifyTree(sd) == backup.totalSamples) {
-            writeJournal("hecha", asideName);
+            try { writeJournal("hecha", asideName); } catch (Exception ignored) {}
             deleteTree(staging);
             journal.delete();
             syncDir(dir);
@@ -1015,14 +1054,12 @@ public class Archive {
             return asideName;
         }
         // No se pudo poner o no verifica: volver atras, comprobando.
-        boolean restored = false;
         if (placed) {
             File failed = new File(staging, "estaciones_fallidas");
             deleteTree(failed);
             if (!sd.renameTo(failed)) {
-                // No se puede ni apartar lo fallido: conservar
-                // diario y respaldo y ofrecer restaurarlo.
-                writeJournal("verificacion_fallida", asideName);
+                try { writeJournal("verificacion_fallida", asideName); }
+                catch (Exception ignored) {}
                 pendingAside = hadCurrent ? asideName : null;
                 cache.clear();
                 throw new Exception("la copia no verifico en su sitio "
@@ -1032,29 +1069,58 @@ public class Archive {
             }
             syncDir(dir);
         }
-        if (hadCurrent
-                && new File(aside, "estaciones").renameTo(sd)) {
-            syncDir(dir);
-            restored = originalSamples < 0
-                    || verifyTree(sd) == originalSamples;
-        } else if (!hadCurrent) {
-            restored = true;
-        }
         cache.clear();
-        if (restored) {
+        if (!hadCurrent) {
             deleteTree(staging);
             journal.delete();
             syncDir(dir);
             throw new Exception("no se pudo poner la copia en su sitio; "
-                    + "se ha restaurado y verificado el archivo anterior");
+                    + "no habia archivo anterior que restaurar");
         }
-        // Ni la copia ni el original verifican: no afirmar nada.
-        // Diario y respaldo quedan, y se ofrece restaurarlo.
-        writeJournal("verificacion_fallida", asideName);
-        pendingAside = hadCurrent ? asideName : null;
+        if (originalSamples < 0) {
+            // v4.2: el original no verificaba ya antes del cambio.
+            // No se afirma que se haya restaurado y verificado: se
+            // conserva apartado junto a la copia preparada, queda el
+            // diario y se ofrece restaurarlo.
+            try { writeJournal("verificacion_fallida", asideName); }
+            catch (Exception ignored) {}
+            pendingAside = asideName;
+            throw new Exception("la copia no verifico y tu archivo "
+                    + "anterior tampoco verificaba; ambas copias se "
+                    + "conservan apartadas y la app te ofrecera "
+                    + "restaurar el archivo anterior");
+        }
+        if (new File(aside, "estaciones").renameTo(sd)) {
+            syncDir(dir);
+            if (verifyTree(sd) == originalSamples) {
+                deleteTree(staging);
+                journal.delete();
+                syncDir(dir);
+                throw new Exception("no se pudo poner la copia en su "
+                        + "sitio; se ha restaurado y verificado el "
+                        + "archivo anterior");
+            }
+            // Volvio a su sitio pero ya no verifica: apartarlo otra
+            // vez para conservarlo y poder ofrecerlo, sin afirmar nada.
+            if (sd.renameTo(new File(aside, "estaciones"))) syncDir(dir);
+        }
+        try { writeJournal("verificacion_fallida", asideName); }
+        catch (Exception ignored) {}
+        pendingAside = asideName;
         throw new Exception("la copia no verifico y el archivo anterior "
                 + "no se pudo restaurar automaticamente; se conserva "
                 + "apartado y la app te ofrecera restaurarlo");
+    }
+
+    /** Nombre de respaldo previo que no pise uno existente. */
+    private String uniqueAsideName() {
+        String base = "respaldo_previo_" + System.currentTimeMillis();
+        String name = base;
+        int n = 1;
+        while (new File(dir, name).exists()) {
+            name = base + "_" + (++n);
+        }
+        return name;
     }
 
     /** Nombre del respaldo previo pendiente de restaurar, o null. */
@@ -1063,10 +1129,13 @@ public class Archive {
     }
 
     /**
-     * Restaura el respaldo pendiente (v4.1), verificando en disco
-     * antes de darlo por bueno. Lo que hubiera en su sitio se
-     * aparta primero; si la restauracion no verifica, se vuelve
-     * atras y el respaldo sigue pendiente.
+     * Restaura el respaldo pendiente, verificando en disco antes de
+     * darlo por bueno (v4.2). Lo que hubiera en su sitio NO se borra:
+     * se aparta como un respaldo previo mas, para conservar ambas
+     * copias hasta que una verifica en su sitio. Si la restauracion
+     * no verifica, se deshace el cambio moviendo cada copia de vuelta
+     * a su sitio (nunca borrando) y el respaldo sigue pendiente con
+     * su diario.
      */
     public synchronized boolean restorePendingBackup() {
         if (pendingAside == null) return false;
@@ -1076,24 +1145,41 @@ public class Archive {
         int expected = verifyTree(asideStations);
         if (expected < 0) return false;
         File sd = stationsDir();
-        File staging = stagingDir();
-        deleteTree(staging);
-        staging.mkdirs();
-        File displaced = new File(staging, "estaciones_desplazadas");
         boolean hadCurrent = sd.exists();
-        if (hadCurrent && !sd.renameTo(displaced)) return false;
-        if (!asideStations.renameTo(sd)
-                || verifyTree(sd) != expected) {
-            // Deshacer: fuera lo restaurado a medias, vuelta lo anterior.
-            deleteTree(sd);
-            if (hadCurrent) displaced.renameTo(sd);
+        String displacedName = null;
+        File displacedStations = null;
+        if (hadCurrent) {
+            displacedName = uniqueAsideName();
+            File displaced = new File(dir, displacedName);
+            displaced.mkdirs();
+            displacedStations = new File(displaced, "estaciones");
+            if (!sd.renameTo(displacedStations)) {
+                deleteTree(displaced);
+                return false;
+            }
+            syncDir(dir);
+        }
+        if (!asideStations.renameTo(sd) || verifyTree(sd) != expected) {
+            // Deshacer sin borrar nada: lo restaurado a medias vuelve
+            // a su respaldo y lo desplazado vuelve a su sitio.
+            if (sd.exists() && !asideStations.exists()) {
+                sd.renameTo(asideStations);
+            }
+            if (hadCurrent && displacedStations.exists()
+                    && !sd.exists()) {
+                displacedStations.renameTo(sd);
+                deleteTree(new File(dir, displacedName));
+            }
             syncDir(dir);
             cache.clear();
+            integrity.add("Restauracion del respaldo pendiente no "
+                    + "verificada; ambas copias se conservan");
             return false;
         }
         syncDir(dir);
-        deleteTree(staging);
+        deleteTree(stagingDir());
         journalFile().delete();
+        deleteTree(aside);
         pendingAside = null;
         cache.clear();
         integrity.add("Archivo anterior restaurado y verificado ("
@@ -1104,8 +1190,9 @@ public class Archive {
 
     /**
      * Verifica un arbol estaciones/ en disco: cada serie decodifica
-     * limpia y entera. Devuelve el total de muestras, o -1 si algo
-     * no verifica. Un arbol ausente o sin series devuelve 0.
+     * limpia y entera, con nombre canonico y estacion valida.
+     * Devuelve el total de muestras, o -1 si algo no verifica.
+     * Un arbol ausente o sin series devuelve 0.
      */
     private int verifyTree(File stationsRoot) {
         if (stationsRoot == null || !stationsRoot.isDirectory()) return 0;
@@ -1114,6 +1201,7 @@ public class Archive {
         if (kids == null) return 0;
         for (File station : kids) {
             if (!station.isDirectory()) continue;
+            if (!station.getName().matches("[a-z0-9_]{1,32}")) return -1;
             File[] series = station.listFiles();
             if (series == null) continue;
             for (File f : series) {
@@ -1123,7 +1211,10 @@ public class Archive {
                 try {
                     int ser = Integer.parseInt(name.substring(
                             6, name.length() - 4));
-                    if (ser < 0 || ser > SERIES_PRESSURE) return -1;
+                    if (ser < 0 || ser > SERIES_PRESSURE
+                            || !name.equals("serie_" + ser + ".bin")) {
+                        return -1;
+                    }
                     Decoded d = decode(readAll(f), ser);
                     if (!d.headerOk || d.discardedBytes > 0) return -1;
                     total += d.series.n;
@@ -1149,7 +1240,10 @@ public class Archive {
         }
         Collections.sort(asides, new java.util.Comparator<File>() {
             public int compare(File x, File y) {
-                return y.getName().compareTo(x.getName());
+                int byTime = Long.compare(y.lastModified(),
+                        x.lastModified());
+                return byTime != 0 ? byTime
+                        : y.getName().compareTo(x.getName());
             }
         });
         for (int i = MAX_ASIDES_KEPT; i < asides.size(); i++) {
@@ -1191,27 +1285,34 @@ public class Archive {
         return false;
     }
 
+    /** Muestras que dice el marcador COMPLETA, o -1 si no se sabe. */
+    private int stagedExpectedSamples(File staging) {
+        try {
+            for (String line : new String(readAll(
+                    new File(staging, "COMPLETA")), "UTF-8").split("\n")) {
+                if (line.startsWith("muestras=")) {
+                    return Integer.parseInt(line.substring(9).trim());
+                }
+            }
+        } catch (Exception ignored) {}
+        return -1;
+    }
+
     /**
      * Recupera una restauracion interrumpida (Android cerro la app a
-     * mitad de «Reemplazar»), tambien las de versiones anteriores sin
-     * diario: si el archivo quedo vacio y hay un respaldo_previo_*,
-     * se restaura. Con diario: si el cambio no habia empezado, se
-     * descarta lo preparado y el original queda intacto; si el
-     * original ya estaba apartado, se completa el cambio con lo
-     * preparado y verificado, o se restaura el apartado si lo
-     * preparado no estaba completo.
+     * mitad de «Sustituir»). Regla v4.2: solo se limpia el diario y
+     * lo preparado cuando lo que hay en su sitio VERIFICA en disco y
+     * se sabe que es; en cualquier caso ambiguo o no verificado se
+     * conservan ambas copias y el diario, y el respaldo apartado se
+     * ofrece para restaurar. Nunca se afirma «intacto» sin comprobar.
+     * Sin diario no hubo sustitucion interrumpida: un archivo vacio
+     * es un archivo vacio y un respaldo antiguo solo se ofrece.
      */
     private void recoverInterruptedRestore() {
         try {
             File staging = stagingDir();
             File journal = journalFile();
             if (!journal.exists()) {
-                // Sin diario no hubo sustitucion interrumpida que
-                // recuperar (v4.1): un archivo vacio es un archivo
-                // vacio, no se resucitan datos de un respaldo
-                // antiguo. El respaldo se conserva podado y solo
-                // se ofrece si el archivo esta vacio.
-                if (staging.exists()) deleteTree(staging);
                 if (!stationsHasData()) {
                     File newest = newestAside();
                     if (newest != null) {
@@ -1219,8 +1320,13 @@ public class Archive {
                         integrity.add("Archivo vacio con un respaldo "
                                 + "previo conservado (" + pendingAside
                                 + "); no se restaura solo, se ofrece");
+                        // Conservar tambien lo preparado, si lo hubiera,
+                        // hasta que una copia verifique en su sitio.
+                        pruneAsides();
+                        return;
                     }
                 }
+                if (staging.exists()) deleteTree(staging);
                 pruneAsides();
                 return;
             }
@@ -1232,23 +1338,76 @@ public class Archive {
                     asideName = line.substring(9).trim();
                 }
             }
-            File aside = asideName.length() > 0
-                    && asideName.indexOf('/') < 0
-                    && asideName.indexOf("..") < 0
-                    ? new File(dir, asideName) : null;
-            boolean asideOk = aside != null
-                    && new File(aside, "estaciones").isDirectory();
-            if ("preparada".equals(phase)) {
-                // El cambio no habia empezado: manda el original.
-                deleteTree(staging);
-                journal.delete();
-                integrity.add("Restauracion interrumpida antes de "
-                        + "sustituir; archivo original intacto");
-                pruneAsides();
+            if (!asideName.matches("respaldo_previo_[0-9]+(_[0-9]+)?")) {
+                integrity.add("Diario de restauracion no reconocido; "
+                        + "se conserva todo sin tocar nada");
                 return;
             }
-            if (stationsHasData() && verifyTree(stationsDir()) >= 0) {
-                // Ya estaba aplicado y verifica en disco.
+            File aside = new File(dir, asideName);
+            boolean asideOk = new File(aside, "estaciones").isDirectory();
+            int currentVerify = verifyTree(stationsDir());
+            boolean currentHas = stationsHasData();
+            if ("preparada".equals(phase)) {
+                if (!asideOk && currentVerify >= 0) {
+                    // Interrupcion antes de apartar el original, y lo
+                    // que hay en su sitio verifica: manda el original.
+                    deleteTree(staging);
+                    journal.delete();
+                    integrity.add("Restauracion interrumpida antes de "
+                            + "sustituir; archivo original verificado "
+                            + "en su sitio (" + currentVerify
+                            + " muestras)");
+                    pruneAsides();
+                    return;
+                }
+                // El original puede estar ya apartado (interrupcion
+                // entre apartarlo y actualizar el diario) o no
+                // verificar: no afirmar nada, conservar ambas copias
+                // y ofrecer el respaldo.
+                pendingAside = asideOk ? asideName : null;
+                integrity.add("Restauracion interrumpida sin verificar; "
+                        + "ambas copias se conservan"
+                        + (asideOk ? " y se ofrece restaurar el "
+                                + "archivo anterior (" + asideName + ")"
+                                : ""));
+                return;
+            }
+            if ("hecha".equals(phase)) {
+                if (currentVerify >= 0) {
+                    deleteTree(staging);
+                    journal.delete();
+                    integrity.add("Restauracion ya aplicada y "
+                            + "verificada; restos limpiados");
+                    pruneAsides();
+                    return;
+                }
+                pendingAside = asideOk ? asideName : null;
+                integrity.add("Restauracion marcada hecha pero lo que "
+                        + "hay no verifica; se conserva todo"
+                        + (asideOk ? " y se ofrece el respaldo" : ""));
+                return;
+            }
+            if ("verificacion_fallida".equals(phase)) {
+                // Nunca se limpia sola: el respaldo se ofrece y ambas
+                // copias quedan hasta que una verifique en su sitio.
+                pendingAside = asideOk ? asideName : null;
+                integrity.add("Sustitucion anterior no verificada; "
+                        + "ambas copias se conservan"
+                        + (asideOk ? " y se ofrece restaurar el "
+                                + "archivo anterior (" + asideName + ")"
+                                : ""));
+                return;
+            }
+            if (!"apartado".equals(phase)) {
+                integrity.add("Diario de restauracion con fase no "
+                        + "reconocida; se conserva todo sin tocar nada");
+                return;
+            }
+            // Fase apartado: el original ya estaba apartado.
+            int expected = stagedExpectedSamples(staging);
+            if (currentHas && expected >= 0
+                    && currentVerify == expected) {
+                // La copia ya estaba en su sitio y verifica entera.
                 deleteTree(staging);
                 journal.delete();
                 integrity.add("Restauracion interrumpida ya aplicada "
@@ -1256,18 +1415,13 @@ public class Archive {
                 pruneAsides();
                 return;
             }
-            // A mitad del cambio, o lo que hay no verifica: completar
-            // con lo preparado si verifica, o restaurar el apartado
-            // verificandolo. Si nada verifica, diario y respaldo se
-            // conservan y se ofrece restaurarlo: no se afirma nada.
-            boolean stagingComplete = new File(staging, "COMPLETA").exists()
-                    && new File(staging, "estaciones").isDirectory()
-                    && verifyTree(new File(staging, "estaciones")) >= 0;
-            if (!stationsHasData() && stagingComplete) {
+            File stagedStations = new File(staging, "estaciones");
+            boolean stagingComplete = expected >= 0
+                    && stagedStations.isDirectory()
+                    && verifyTree(stagedStations) == expected;
+            if (!currentHas && stagingComplete) {
                 deleteTree(stationsDir());
-                int expected = verifyTree(new File(staging, "estaciones"));
-                if (new File(staging, "estaciones")
-                        .renameTo(stationsDir())
+                if (stagedStations.renameTo(stationsDir())
                         && verifyTree(stationsDir()) == expected) {
                     deleteTree(staging);
                     journal.delete();
@@ -1277,11 +1431,16 @@ public class Archive {
                     pruneAsides();
                     return;
                 }
+                // No verifico al ponerla: devolverla a lo preparado
+                // si se puede y ofrecer el archivo anterior.
+                if (stationsDir().exists() && !stagedStations.exists()) {
+                    stationsDir().renameTo(stagedStations);
+                }
+                syncDir(dir);
             }
             if (asideOk) {
                 pendingAside = asideName;
-                if (!stationsHasData()
-                        && restorePendingBackup()) {
+                if (!stationsHasData() && restorePendingBackup()) {
                     integrity.add("Restauracion interrumpida: archivo "
                             + "anterior recuperado y verificado de "
                             + asideName);
@@ -1293,7 +1452,7 @@ public class Archive {
                 return;
             }
             integrity.add("Restauracion interrumpida sin respaldo "
-                    + "utilizable; diario conservado");
+                    + "utilizable; diario y copia preparada conservados");
         } catch (Exception e) {
             integrity.add("No se pudo comprobar una restauracion "
                     + "interrumpida: " + e.getMessage());

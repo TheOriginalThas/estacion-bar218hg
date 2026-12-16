@@ -1695,6 +1695,14 @@ public class MainActivity extends Activity implements BleManager.Listener {
         exportRow.addView(headerButton("Exportar copia", true,
                 new View.OnClickListener() {
             public void onClick(View v) {
+                // v4.2: con el historico vacio no se ofrece guardar:
+                // el ZIP resultante no se podria reabrir.
+                if (archive.totalSamples() == 0) {
+                    showMessage("Histórico vacío",
+                            "Todavía no hay muestras archivadas; "
+                            + "no hay nada que exportar.");
+                    return;
+                }
                 Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
                 intent.addCategory(Intent.CATEGORY_OPENABLE);
                 intent.setType("application/zip");
