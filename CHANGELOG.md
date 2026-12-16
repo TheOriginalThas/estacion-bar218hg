@@ -8,6 +8,170 @@ All notable changes to this project are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [4.7] - 2026-12-16
+
+### Corregido / Fixed
+
+- Auditoría v4.6, graves de archivo: restos de «Sustituir
+  conservando» ofrecibles y restaurables en cadena y nunca
+  podados sin aviso; exportar avisa de todo lo omitido (respaldo
+  pendiente, staging, diario, legado); descartar limpia el
+  staging y desbloquea Sustituir; activo no verificable con
+  respaldo válido sin diario se ofrece para restaurar; la
+  migración CSV v1 conserva el original si hay conflictos o
+  líneas no parseables; la poda protege el respaldo recién
+  creado aunque el reloj retroceda; cerrojo global de proceso
+  para todo el trabajo de archivo. / v4.6 audit, archive
+  majors: preserved-restore remains are offered and restorable
+  in chain and never pruned silently; export warns about
+  everything omitted (pending backup, staging, journal,
+  legacy); discarding clears staging and unblocks Replace; an
+  unverifiable active archive with a valid backup and no
+  journal is offered for restore; CSV v1 migration keeps the
+  original on conflicts or unparsable lines; pruning protects
+  the just-created backup even if the clock goes backwards;
+  process-wide lock for all archive work.
+- Bluetooth: reintentos sin escritura probada acotados con fin
+  de cola avisado; estación ajena bloquea reloj/descarga/fusión
+  hasta decidir y al rechazar se olvida como destino; el
+  contador de reconexiones solo se reinicia con servicios
+  validados y hay timeout de conexión/descubrimiento; muestras
+  ancladas a la escritura del comando al cruzar la hora;
+  SETTINGS tardía revalida lo ya fusionado antes del corte;
+  cancelar el diálogo de ceros reprograma la desconexión. /
+  Bluetooth: retries without a proven write are bounded and
+  end the queue with a warning; a foreign station blocks
+  clock/download/merge until decided and is forgotten as
+  target when rejected; the reconnect counter only resets
+  after validated services, with connect/discovery timeouts;
+  samples anchor to the command write across the hour; a late
+  SETTINGS revalidates what was merged before the cutoff;
+  cancelling the zeros dialog reschedules disconnection.
+- Interfaz y en vivo: trabajo de archivo único por proceso sin
+  duplicar al recrear, diálogos solo en Activity viva, cierre
+  SAF fuera del hilo principal y arranque en frío en segundo
+  plano; editor con estación capturada y nombrada al confirmar;
+  diagnóstico deduplicado y acotado; sin bucle de posts con En
+  vivo oculto; aprendizaje que salta huecos permanentes,
+  tendencias sin fuga de futuro, refresco sin O(archivo),
+  gráfica con rango/columnas/estadísticas cacheados, rango
+  Todo que sigue a los datos y caducidad >15 min sin dato
+  reciente en hielo, previsión y cabecera. / UI and live:
+  process-wide single archive job with no duplication on
+  recreation, dialogs only on a live Activity, SAF close off
+  the UI thread and cold start in the background; editor
+  captures and names its station on confirm; deduplicated,
+  bounded diagnostics; no post loop while Live is hidden;
+  learning skips permanent gaps, trends have no future leak,
+  refresh is not O(archive), chart caches range/columns/stats,
+  the All range follows new data, and data older than 15 min
+  is not recent for ice, forecast or header.
+
+## [4.6] - 2026-12-16
+
+### Corregido / Fixed
+
+- Auditoría agresiva completa: archivo (huecos >10 años con
+  round-trip, corruptos conservados y avisados, exportación
+  validada antes de truncar el destino, vincular todo-o-nada
+  conservando restos, recuperación sin callejones), descarga/BLE
+  (token por petición, reintentos sin quemar intentos sin
+  escribir, ancla por canal al cruzar la hora, sincronización
+  siempre con resultado y día marcado solo con escritura probada,
+  sesiones zombi cerradas, dispositivo no BAR218HG desconectado,
+  estación ajena con confirmación, exclusión archivo/descarga) y
+  en vivo/previsión/gráficas (caducidad visible, hielo solo con
+  Exterior reciente, presión con un solo criterio, caché de
+  previsión, aprendizaje sin cuantizar ni entrenar con futuro,
+  previsión sin inventar, huecos de gráfica sin escalar por el
+  vecino, editor con estación visible y huecos conservables,
+  diario completo solo con device-info y todos los canales).
+  / Full aggressive audit: archive (gaps over 10 years with
+  round-trip, corrupt files kept and reported, export validated
+  before truncating the destination, all-or-nothing linking that
+  keeps leftovers, recovery with no dead ends), download/BLE
+  (per-request token, retries that do not burn attempts without
+  writing, per-channel anchor across the hour, sync always
+  emitting a result with the day marked only on proven write,
+  zombie sessions closed, non-BAR218HG device disconnected,
+  foreign station confirmed first, archive/download exclusion)
+  and live/forecast/charts (visible staleness, ice only with
+  truly recent outdoor data, single pressure criterion, forecast
+  cache, learning without quantizing or future training, forecast
+  without inventing, chart gaps not scaled by neighbours, editor
+  showing its station and preserving gaps, daily complete only
+  with device-info and every expected channel).
+
+## [4.5] - 2026-12-16
+
+### Corregido / Fixed
+
+- La descarga de histórico ya no se bloquea a sí misma: tras
+  Interior T/H completo, pedir la presión y después los demás
+  canales devolvía «ya hay una petición en curso». La petición
+  concreta se libera al escribir su comando; el modo histórico
+  (y la exclusión con sincronizar la hora) dura toda la cola.
+  Simulación completa Interior → presión → Exterior → Dormitorio
+  como test permanente.
+  / History download no longer blocks itself: after a complete
+  indoor T/H burst, requesting pressure and then the other
+  channels returned "a request is already in progress". Each
+  request is released once its command is written; history mode
+  (and exclusion with time sync) lasts the whole queue. Full
+  indoor → pressure → outdoor → bedroom simulation as a
+  permanent test.
+
+## [4.4] - 2026-12-16
+
+### Corregido / Fixed
+
+- Descartar el respaldo anterior solo se permite si el histórico
+  activo se lee y verifica entero (con muestras); si está vacío o
+  dañado, el respaldo se conserva. La restauración y la sustitución
+  cotejan todos los valores (huella SHA-256 de cada muestra), no
+  solo el número de muestras, antes de darse por verificadas.
+  / Discarding the previous backup is only allowed when the active
+  archive reads and verifies in full (with samples); if it is empty
+  or damaged, the backup is kept. Restore and replace compare every
+  value (SHA-256 digest of each sample), not just sample counts,
+  before being declared verified.
+- Vincular histórico importado es todo o nada: con cualquier
+  conflicto no se toca ninguna serie de destino y el origen se
+  conserva; un fallo de escritura deshace lo ya escrito.
+  / Linking an imported archive is all or nothing: any conflict
+  leaves every destination series untouched and keeps the source;
+  a write failure rolls back what was already written.
+- Exportar solo anuncia éxito tras cerrar el fichero; Cancelar
+  cierra el flujo y desbloquea un proveedor atascado, y el diálogo
+  se queda visible hasta terminar. Sobrescribir trunca el destino.
+  / Export only reports success after closing the file; Cancel
+  closes the stream and unblocks a stalled provider, and the dialog
+  stays visible until it finishes. Overwriting truncates.
+- CSV: los nombres que empiezan por =, +, -, @, | o % se prefijan
+  para que una hoja de cálculo no los interprete como fórmulas.
+  / CSV: names starting with =, +, -, @, | or % are prefixed so a
+  spreadsheet cannot interpret them as formulas.
+- Bluetooth: cada lectura comprueba que pertenece a la sesión
+  actual (generación de sesión); un tiempo de espera GATT cierra la
+  sesión en vez de dejar una operación zombi; sincronizar hora e
+  histórico se excluyen; la verificación de hora comprueba también
+  el reloj de la estación. Al destruir la actividad se para BLE.
+  / Bluetooth: every reading is checked against the current
+  session (session generation); a GATT timeout closes the session
+  instead of leaving a zombie operation; time sync and history
+  download exclude each other; time verification also checks the
+  station clock. Destroying the activity stops BLE.
+- Rangos físicos validados (temperatura, humedad, presión), estado
+  en vivo limpio al reconectar, previsión solo con datos recientes,
+  histórico anclado a la hora en que se pidió la descarga, editor
+  que captura estación y serie al abrir el diálogo, y exportación
+  sin retener el cerrojo del archivo (sin congelar la pantalla).
+  / Physical ranges validated (temperature, humidity, pressure),
+  live state cleared on reconnect, forecast only with recent data,
+  history anchored to when the download was requested, editor
+  capturing station and series when the dialog opens, and export
+  without holding the archive lock (no frozen screen).
+
 ## [4.3] - 2026-12-16
 
 ### Añadido / Added

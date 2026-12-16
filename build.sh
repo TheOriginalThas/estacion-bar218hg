@@ -13,7 +13,7 @@ KS="${KEYSTORE:?Define KEYSTORE (ruta al almacén de claves)}"
 PASS_FILE="${KEYSTORE_PASS_FILE:?Define KEYSTORE_PASS_FILE}"
 KEY_PASS_FILE="${KEY_PASS_FILE:?Define KEY_PASS_FILE}"
 KEY_ALIAS="${KEY_ALIAS:-personal}"
-OUT="${OUT:-Estacion BAR218HG v4.3.apk}"
+OUT="${OUT:-Estacion BAR218HG v4.7.apk}"
 
 rm -rf build
 mkdir -p build/classes build/dex
