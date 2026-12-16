@@ -83,6 +83,31 @@ public class Archive {
     // Respaldos previos que se conservan tras sustituir (v4.1): el
     // mas reciente y uno mas, nunca una pila sin limite.
     private static final int MAX_ASIDES_KEPT = 2;
+    // v4.6: hueco maximo entre muestras consecutivas. Antes el
+    // decodificador rechazaba >10 anos pero el codificador lo
+    // escribia igual: perdida silenciosa al reiniciar y ZIP que la
+    // propia app rechazaba. Ahora codificar y decodificar comparten
+    // el mismo limite (200 anos) y codificar valida antes de escribir.
+    static final long MAX_DELTA_MIN = 60L * 24 * 366 * 200;
+    // Un solo cerrojo para todas las instancias del proceso (v4.6):
+    // dos Archive sobre el mismo directorio no pueden entrelazar
+    // escrituras aunque la UI cree otro.
+    // v4.7: cerrojo global DE PROCESO de verdad (antes declarado y
+    // sin usar): Fusionar de una instancia recreada no se entrelaza
+    // con Sustituir/exportar de la anterior. Reentrante porque los
+    // metodos publicos se llaman entre si.
+    private static final java.util.concurrent.locks.ReentrantLock
+            GLOBAL_LOCK =
+            new java.util.concurrent.locks.ReentrantLock();
+    // Ultimo respaldo creado en este proceso: la poda nunca lo
+    // borra recien creado aunque el reloj haya retrocedido y su
+    // nombre parezca el mas antiguo (v4.7). Solo el ultimo: los
+    // anteriores si se podan con normalidad.
+    private static volatile String LAST_CREATED_ASIDE = null;
+    private static final java.util.concurrent.atomic.AtomicLong
+            DATA_GENERATION = new java.util.concurrent.atomic.AtomicLong();
+    private static final java.util.concurrent.atomic.AtomicLong
+            TMP_COUNTER = new java.util.concurrent.atomic.AtomicLong();
 
     public static class Series {
         public long[] tMin = new long[0];
@@ -115,15 +140,137 @@ public class Archive {
     private String currentStation = UNKNOWN_STATION;
     private final Map<String, Series> cache = new HashMap<String, Series>();
     private final List<String> integrity = new ArrayList<String>();
+
+    /** Integridad acotada (v4.7, M5): ultimas 200 lineas. */
+    private void addIntegrity(String line) {
+        integrity.add(line);
+        while (integrity.size() > 200) integrity.remove(0);
+    }
     private String lastWriteError = null;
     // Respaldo previo pendiente de ofrecer/restaurar cuando una
     // sustitucion no pudo verificarse (v4.1). Null si no hay nada
     // pendiente: un respaldo antiguo a secas no resucita datos.
     private String pendingAside = null;
+    // v4.7: cola de respaldos/restos pendientes de ofrecer, en
+    // orden. Antes solo cabia uno: «Sustituir conservando» con un
+    // respaldo ya pendiente dejaba los restos huerfanos, no
+    // ofrecibles y podables. pendingAside es la cabeza de la cola.
+    private final List<String> pendingAsides =
+            new ArrayList<String>();
+    // v4.6: series que no se pudieron leer/reparar sin riesgo. No se
+    // cachea un vacio que luego sobrescriba el fichero: fusionar o
+    // editar esas series se rechaza hasta resolverlo.
+    private final java.util.Map<String, String> loadProblems =
+            new java.util.concurrent.ConcurrentHashMap<String, String>();
+    // v4.6: recuperacion ambigua sin respaldo ofrecible (diario o
+    // copia preparada sin respaldo): no queda varada ni se destruye
+    // al sustituir; hay salida explicita (descartar verificando el
+    // activo o sustituir conservando los restos).
+    private boolean recoveryBlocked = false;
+    private String recoveryMessage = null;
+    private String lastWarning = null;
+
+    /** Generacion de datos: cambia con cada escritura (v4.6). */
+    public static long dataGeneration() { return DATA_GENERATION.get(); }
+    static void bumpGeneration() { DATA_GENERATION.incrementAndGet(); }
+    /** Aviso veraz no fatal (p. ej. diario no borrado), o null. */
+    public String lastWarning() {
+        GLOBAL_LOCK.lock();
+        try {
+            return lastWarningLocked();
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private String lastWarningLocked() { return lastWarning; }
+    public boolean recoveryBlocked() {
+        GLOBAL_LOCK.lock();
+        try {
+            return recoveryBlockedLocked();
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private boolean recoveryBlockedLocked() {
+        return recoveryBlocked;
+    }
+    public String recoveryMessage() {
+        GLOBAL_LOCK.lock();
+        try {
+            return recoveryMessageLocked();
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private String recoveryMessageLocked() {
+        return recoveryMessage;
+    }
+    /** Problemas de lectura que bloquean escribir una serie. */
+    public java.util.Map<String, String> loadProblems() {
+        GLOBAL_LOCK.lock();
+        try {
+            return loadProblemsLocked();
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private java.util.Map<String, String> loadProblemsLocked() {
+        return new HashMap<String, String>(loadProblems);
+    }
 
     public Archive(File dir) {
         this.dir = dir;
-        recoverInterruptedRestore();
+        GLOBAL_LOCK.lock();
+        try {
+            recoverInterruptedRestore();
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    /** Cola de pendientes (copia), cabeza primero (v4.7). */
+    public List<String> pendingRestoreBackups() {
+        GLOBAL_LOCK.lock();
+        try {
+            return new ArrayList<String>(pendingAsides);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private void addPendingAside(String name) {
+        if (name == null || name.length() == 0) return;
+        if (!pendingAsides.contains(name)) pendingAsides.add(name);
+        if (pendingAside == null) pendingAside = name;
+    }
+
+    private void setPendingAside(String name) {
+        // Cabeza explicita (diario): va primera sin perder el resto.
+        if (name == null) {
+            pendingAside = pendingAsides.isEmpty()
+                    ? null : pendingAsides.get(0);
+            return;
+        }
+        pendingAsides.remove(name);
+        pendingAsides.add(0, name);
+        pendingAside = name;
+    }
+
+    private void removePendingAside(String name) {
+        pendingAsides.remove(name);
+        if (name != null && name.equals(pendingAside)) {
+            pendingAside = pendingAsides.isEmpty()
+                    ? null : pendingAsides.get(0);
+        }
+    }
+
+    private void clearPendingAsides() {
+        pendingAsides.clear();
+        pendingAside = null;
     }
 
     // ---------------- Estaciones ----------------
@@ -146,12 +293,30 @@ public class Archive {
         return "est_" + hash.substring(0, 16).toLowerCase(java.util.Locale.ROOT);
     }
 
-    public synchronized void setCurrentStation(String key) {
+    public void setCurrentStation(String key) {
+        GLOBAL_LOCK.lock();
+        try {
+            setCurrentStationLocked(key);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private void setCurrentStationLocked(String key) {
         flush();
         currentStation = sanitizeStation(key);
     }
 
-    public synchronized String currentStation() {
+    public String currentStation() {
+        GLOBAL_LOCK.lock();
+        try {
+            return currentStationLocked();
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private String currentStationLocked() {
         return currentStation;
     }
 
@@ -168,7 +333,16 @@ public class Archive {
     }
 
     /** Estaciones con archivo en disco, mas la actual. */
-    public synchronized List<String> stations() {
+    public List<String> stations() {
+        GLOBAL_LOCK.lock();
+        try {
+            return stationsLocked();
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private List<String> stationsLocked() {
         List<String> out = new ArrayList<String>();
         File sd = stationsDir();
         File[] kids = sd.listFiles();
@@ -189,7 +363,16 @@ public class Archive {
      * destino ya existe, fusiona en vez de sobrescribir.
      * Devuelve cuantas series se migraron.
      */
-    public synchronized int migrateLegacy(String targetStation) {
+    public int migrateLegacy(String targetStation) {
+        GLOBAL_LOCK.lock();
+        try {
+            return migrateLegacyLocked(targetStation);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private int migrateLegacyLocked(String targetStation) {
         String target = sanitizeStation(targetStation);
         int moved = 0;
         for (int s = 0; s <= SERIES_PRESSURE; s++) {
@@ -200,7 +383,7 @@ public class Archive {
                 if (!d.headerOk || d.discardedBytes > 0) {
                     // v4.3: un original antiguo que no decodifica
                     // limpio NO se borra: puede ser la unica copia.
-                    integrity.add("Migracion de serie_" + s + ".bin no "
+                    addIntegrity("Migracion de serie_" + s + ".bin no "
                             + "verificada (" + d.problem + "); fichero "
                             + "original conservado sin borrar");
                     continue;
@@ -208,8 +391,17 @@ public class Archive {
                 if (d.series.n > 0) {
                     MergeResult r = mergeSeriesWithReport(
                             target, s, d.series, false);
+                    if (r.conflicts > 0) {
+                        // v4.6: valores del original perdieron por
+                        // conflicto: el original NO se borra.
+                        addIntegrity("Migracion de serie_" + s
+                                + ".bin con " + r.conflicts
+                                + " conflictos; fichero original "
+                                + "conservado sin borrar");
+                        continue;
+                    }
                     if (!r.written) {
-                        integrity.add("Migracion de serie_" + s
+                        addIntegrity("Migracion de serie_" + s
                                 + ".bin no guardada; fichero original "
                                 + "conservado sin borrar");
                         continue;
@@ -223,28 +415,51 @@ public class Archive {
                 // Solo se borra el original tras verificar el nuevo
                 // en disco, limpio y con todas las muestras.
                 Decoded check = decode(readAll(dest), s);
-                if (!check.headerOk || check.discardedBytes > 0
-                        || check.series.n < d.series.n) {
-                    integrity.add("Migracion de serie_" + s + ".bin no "
+                // v4.6: cotejar marcas Y valores, no solo contar:
+                // cada dato real del original debe estar en destino
+                // con su mismo valor (un centinela original puede
+                // quedar completado por el destino).
+                boolean valuesOk = check.headerOk
+                        && check.discardedBytes == 0;
+                if (valuesOk) {
+                    int bMiss = s == SERIES_PRESSURE ? 65535 : NO_HUM;
+                    for (int i = 0; i < d.series.n && valuesOk; i++) {
+                        int at = Arrays.binarySearch(
+                                check.series.tMin, 0,
+                                check.series.n, d.series.tMin[i]);
+                        if (at < 0
+                                || (d.series.a[i] != NO_TEMP
+                                    && check.series.a[at]
+                                            != d.series.a[i])
+                                || (d.series.b[i] != bMiss
+                                    && check.series.b[at]
+                                            != d.series.b[i])) {
+                            valuesOk = false;
+                        }
+                    }
+                }
+                if (!valuesOk) {
+                    addIntegrity("Migracion de serie_" + s + ".bin no "
                             + "verificada en destino; fichero original "
                             + "conservado sin borrar");
                     continue;
                 }
                 if (!legacy.delete()) {
-                    integrity.add("Migracion de serie_" + s + ".bin "
+                    addIntegrity("Migracion de serie_" + s + ".bin "
                             + "verificada, pero no se pudo borrar el "
                             + "original; se conserva");
                     continue;
                 }
-                new File(dir, "serie_" + s + ".bin.tmp").delete();
+                // El temporal heredado no se borra a ciegas (v4.6):
+                // puede ser la unica copia de otra escritura.
                 moved++;
             } catch (Exception e) {
-                integrity.add("Migracion de serie_" + s + ".bin fallida: "
+                addIntegrity("Migracion de serie_" + s + ".bin fallida: "
                         + e.getMessage() + " (fichero conservado)");
             }
         }
         if (moved > 0) {
-            integrity.add("Archivo anterior migrado a la estacion \""
+            addIntegrity("Archivo anterior migrado a la estacion \""
                     + target + "\" (" + moved + " series)");
         }
         return moved;
@@ -252,16 +467,43 @@ public class Archive {
 
     // ---------------- Integridad ----------------
 
-    public synchronized List<String> integrityReport() {
+    public List<String> integrityReport() {
+        GLOBAL_LOCK.lock();
+        try {
+            return integrityReportLocked();
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private List<String> integrityReportLocked() {
         return new ArrayList<String>(integrity);
     }
 
-    public synchronized String lastWriteError() {
+    public String lastWriteError() {
+        GLOBAL_LOCK.lock();
+        try {
+            return lastWriteErrorLocked();
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private String lastWriteErrorLocked() {
         return lastWriteError;
     }
 
     /** Verifica (y repara) todas las series de todas las estaciones. */
-    public synchronized List<String> verifyAll() {
+    public List<String> verifyAll() {
+        GLOBAL_LOCK.lock();
+        try {
+            return verifyAllLocked();
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private List<String> verifyAllLocked() {
         for (String st : stations()) {
             for (int s = 0; s <= SERIES_PRESSURE; s++) {
                 if (fileFor(st, s).exists()) load(st, s);
@@ -272,11 +514,29 @@ public class Archive {
 
     // ---------------- Carga ----------------
 
-    public synchronized Series load(int series) {
+    public Series load(int series) {
+        GLOBAL_LOCK.lock();
+        try {
+            return loadLocked(series);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private Series loadLocked(int series) {
         return load(currentStation, series);
     }
 
-    public synchronized Series load(String station, int series) {
+    public Series load(String station, int series) {
+        GLOBAL_LOCK.lock();
+        try {
+            return loadLocked(station, series);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private Series loadLocked(String station, int series) {
         station = sanitizeStation(station);
         String key = station + "/" + series;
         Series s = cache.get(key);
@@ -286,55 +546,126 @@ public class Archive {
         recoverTmp(f, station, series);
         if (f.exists()) {
             try {
-                Decoded d = decode(readAll(f), series);
+                byte[] raw = readAll(f);
+                Decoded d = decode(raw, series);
                 if (!d.headerOk) {
                     File aside = new File(f.getParentFile(),
-                            f.getName() + ".corrupto-" + System.currentTimeMillis());
+                            f.getName() + ".corrupto-"
+                                    + System.currentTimeMillis());
                     boolean movedAside = f.renameTo(aside);
-                    integrity.add(station + " serie " + series
+                    addIntegrity(station + " serie " + series
                             + ": cabecera invalida, fichero apartado como "
-                            + aside.getName() + (movedAside ? "" : " (renombrado fallido)")
+                            + aside.getName()
+                            + (movedAside ? "" : " (renombrado fallido)")
                             + "; se empieza serie vacia sin borrar nada");
                     s = new Series();
+                    if (!movedAside) {
+                        // v4.6: no cachear un vacio que una fusion
+                        // posterior escriba encima del corrupto.
+                        loadProblems.put(key,
+                                "cabecera invalida y no se pudo apartar");
+                        return s;
+                    }
                 } else {
                     s = d.series;
                     if (d.discardedBytes > 0) {
-                        integrity.add(station + " serie " + series + ": "
+                        addIntegrity(station + " serie " + series + ": "
                                 + d.discardedBytes + " bytes de cola corrupta o "
                                 + "truncada descartados (" + d.problem + "); "
                                 + s.n + " muestras validas conservadas");
-                        writeAtomic(f, encode(series, s));
+                        // v4.6: conservar el original entero apartado
+                        // antes de reparar; si no se puede, no se
+                        // cachea ni se sobrescribe nada.
+                        File aside = new File(f.getParentFile(),
+                                f.getName() + ".corrupto-"
+                                        + System.currentTimeMillis());
+                        try {
+                            writeAtomic(aside, raw);
+                            writeAtomic(f, encode(series, s));
+                            bumpGeneration();
+                        } catch (Exception repairFail) {
+                            loadProblems.put(key,
+                                    "cola corrupta y reparacion fallida: "
+                                            + repairFail.getMessage());
+                            addIntegrity(station + " serie " + series
+                                    + ": reparacion no aplicada ("
+                                    + repairFail.getMessage()
+                                    + "); prefijo valido mostrado sin "
+                                    + "cachear y sin sobrescribir");
+                            return s;
+                        }
                     }
                 }
             } catch (Exception e) {
-                integrity.add(station + " serie " + series
-                        + ": no se pudo leer (" + e.getMessage() + ")");
-                s = new Series();
+                // v4.6: fallo de lectura != serie vacia. No cachear:
+                // una fusion posterior no debe sobrescribir a ciegas.
+                addIntegrity(station + " serie " + series
+                        + ": no se pudo leer (" + e.getMessage()
+                        + "); no se cachea como vacia");
+                loadProblems.put(key, "no se pudo leer: "
+                        + e.getMessage());
+                return new Series();
             }
         }
+        loadProblems.remove(key);
         cache.put(key, s);
         return s;
     }
 
-    /** Temporal de una reescritura interrumpida: adoptar solo si el
-     *  principal no existe y el temporal decodifica limpio entero. */
+    /** Temporal de una reescritura interrumpida (v4.6): nunca se
+     *  borra si puede ser la unica copia util. Si el principal falta
+     *  o esta corrupto y el temporal decodifica limpio, se adopta
+     *  apartando el principal; en cualquier otro caso el temporal
+     *  se conserva como .interrumpido-<instante>. */
     private void recoverTmp(File f, String station, int series) {
-        File tmp = new File(f.getParentFile(), f.getName() + ".tmp");
-        if (!tmp.exists()) return;
-        try {
-            if (!f.exists()) {
+        File parent = f.getParentFile();
+        if (parent == null || !parent.isDirectory()) return;
+        File[] kids = parent.listFiles();
+        if (kids == null) return;
+        for (File tmp : kids) {
+            String name = tmp.getName();
+            if (!name.startsWith(f.getName() + ".tmp")) continue;
+            try {
                 Decoded d = decode(readAll(tmp), series);
-                if (d.headerOk && d.discardedBytes == 0) {
+                boolean tmpClean = d.headerOk && d.discardedBytes == 0;
+                boolean mainUsable = false;
+                if (f.exists()) {
+                    Decoded dm = decode(readAll(f), series);
+                    mainUsable = dm.headerOk && dm.discardedBytes == 0;
+                }
+                if (tmpClean && !mainUsable) {
+                    if (f.exists()) {
+                        File aside = new File(parent, f.getName()
+                                + ".corrupto-"
+                                + System.currentTimeMillis());
+                        if (!f.renameTo(aside)) {
+                            addIntegrity(station + " serie " + series
+                                    + ": temporal limpio conservado, "
+                                    + "no se pudo apartar el principal");
+                            continue;
+                        }
+                    }
                     if (tmp.renameTo(f)) {
-                        integrity.add(station + " serie " + series
-                                + ": recuperada de una escritura interrumpida");
-                        return;
+                        addIntegrity(station + " serie " + series
+                                + ": recuperada de una escritura "
+                                + "interrumpida");
+                        bumpGeneration();
+                        continue;
                     }
                 }
+                File kept = new File(parent, f.getName()
+                        + ".interrumpido-" + System.currentTimeMillis());
+                if (tmp.renameTo(kept)) {
+                    addIntegrity(station + " serie " + series
+                            + ": temporal de escritura interrumpida "
+                            + "conservado como " + kept.getName()
+                            + " (no se borra: puede ser la unica copia)");
+                }
+            } catch (Exception e) {
+                addIntegrity(station + " serie " + series
+                        + ": temporal interrumpido conservado sin "
+                        + "tocar (" + e.getMessage() + ")");
             }
-            tmp.delete();
-        } catch (Exception ignored) {
-            tmp.delete();
         }
     }
 
@@ -342,11 +673,29 @@ public class Archive {
      *  el valor horario de la memoria de la estacion (mas lo que ya
      *  hubiera guardado de versiones anteriores, que no se borra);
      *  las medidas instantaneas en vivo no se archivan. */
-    public synchronized Series view(int series) {
+    public Series view(int series) {
+        GLOBAL_LOCK.lock();
+        try {
+            return viewLocked(series);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private Series viewLocked(int series) {
         return view(currentStation, series);
     }
 
-    public synchronized Series view(String station, int series) {
+    public Series view(String station, int series) {
+        GLOBAL_LOCK.lock();
+        try {
+            return viewLocked(station, series);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private Series viewLocked(String station, int series) {
         return load(sanitizeStation(station), series);
     }
 
@@ -358,7 +707,7 @@ public class Archive {
      * los llamantes del ciclo de vida; cada fusion de historico ya
      * escribe con fsync antes de dar las muestras por guardadas.
      */
-    public synchronized void flush() {
+    public void flush() { // no-op: sin cerrojo (v4.4)
     }
 
     /** Resultado de una fusion: muestras nuevas, conflictos
@@ -389,15 +738,20 @@ public class Archive {
     /** Resultado de fusionar una copia entera (v4.1). */
     public static class BackupMergeResult {
         public int added = 0;
+        public int conflicts = 0;
+        public int completed = 0;
+        public int unchanged = 0;
         public int seriesOk = 0;
         public int seriesFailed = 0;
         public String firstError = null;
+        /** Aviso si tras fusionar el archivo ya no es exportable. */
+        public String warning = null;
         public boolean partial() { return seriesFailed > 0; }
     }
 
     /**
      * Fusiona muestras sin duplicar: clave = minuto epoch UTC. Regla
-     * de el usuario (v3.1) para el historico de la estacion: al intentar
+     * del usuario (v3.1) para el historico de la estacion: al intentar
      * guardar un valor historico se comprueba si ya hay otro
      * diferente en ese minuto; si lo hay, se respeta el que esta y
      * el entrante se descarta (conflicto). Si no hay ninguno, el
@@ -409,12 +763,33 @@ public class Archive {
      * overwrite=false (desde la v3.2 no hay guardado en vivo).
      * Devuelve cuantas muestras nuevas entraron.
      */
-    public synchronized int merge(int series, long[] t, int[] a, int[] b,
+    public int merge(int series, long[] t, int[] a, int[] b,
+                                  boolean hist, boolean overwrite) {
+        GLOBAL_LOCK.lock();
+        try {
+            return mergeLocked(series, t, a, b, hist, overwrite);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private int mergeLocked(int series, long[] t, int[] a, int[] b,
                                   boolean hist, boolean overwrite) {
         return merge(currentStation, series, t, a, b, hist, overwrite);
     }
 
-    public synchronized int merge(String station, int series, long[] t,
+    public int merge(String station, int series, long[] t,
+                                  int[] a, int[] b, boolean hist,
+                                  boolean overwrite) {
+        GLOBAL_LOCK.lock();
+        try {
+            return mergeLocked(station, series, t, a, b, hist, overwrite);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private int mergeLocked(String station, int series, long[] t,
                                   int[] a, int[] b, boolean hist,
                                   boolean overwrite) {
         Series in = new Series();
@@ -428,7 +803,19 @@ public class Archive {
     }
 
     /** Como merge, pero con el detalle de conflictos descartados. */
-    public synchronized MergeResult mergeWithReport(int series, long[] t,
+    public MergeResult mergeWithReport(int series, long[] t,
+                                                    int[] a, int[] b,
+                                                    boolean hist,
+                                                    boolean overwrite) {
+        GLOBAL_LOCK.lock();
+        try {
+            return mergeWithReportLocked(series, t, a, b, hist, overwrite);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private MergeResult mergeWithReportLocked(int series, long[] t,
                                                     int[] a, int[] b,
                                                     boolean hist,
                                                     boolean overwrite) {
@@ -443,17 +830,76 @@ public class Archive {
     }
 
     /** Fusiona una serie entera conservando el flag historico por muestra. */
-    public synchronized int mergeSeries(String station, int series,
+    public int mergeSeries(String station, int series,
+                                        Series in, boolean overwrite) {
+        GLOBAL_LOCK.lock();
+        try {
+            return mergeSeriesLocked(station, series, in, overwrite);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private int mergeSeriesLocked(String station, int series,
                                         Series in, boolean overwrite) {
         return mergeSeriesWithReport(station, series, in, overwrite).added;
     }
 
-    public synchronized MergeResult mergeSeriesWithReport(String station,
+    public MergeResult mergeSeriesWithReport(String station,
+                                        int series, Series in,
+                                        boolean overwrite) {
+        GLOBAL_LOCK.lock();
+        try {
+            return mergeSeriesWithReportLocked(station, series, in, overwrite);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private MergeResult mergeSeriesWithReportLocked(String station,
                                         int series, Series in,
                                         boolean overwrite) {
         MergeResult result = new MergeResult();
         station = sanitizeStation(station);
         Series s = load(station, series);
+        if (loadProblems.containsKey(station + "/" + series)) {
+            result.written = false;
+            result.error = "serie no legible sin riesgo ("
+                    + loadProblems.get(station + "/" + series)
+                    + "); no se sobrescribe";
+            lastWriteError = result.error;
+            return result;
+        }
+        Series out = computeMerge(series, s, in, overwrite, result);
+        out.formatVersion = FORMAT_V2;
+        try {
+            writeAtomic(fileFor(station, series), encode(series, out));
+            cache.put(station + "/" + series, out);
+            loadProblems.remove(station + "/" + series);
+            bumpGeneration();
+            lastWriteError = null;
+        } catch (Exception e) {
+            lastWriteError = "No se pudo guardar la serie " + series + " de "
+                    + station + ": " + e.getMessage();
+            addIntegrity(lastWriteError);
+            // v4.1: contar solo lo que quedo guardado. La cache no
+            // se actualizo, asi que nada de esta fusion esta en el
+            // archivo: added/completed a cero y fallo visible.
+            result.written = false;
+            result.error = lastWriteError;
+            result.added = 0;
+            result.addedWithData = 0;
+            result.completed = 0;
+        }
+        return result;
+    }
+
+    /** Fusion pura en memoria, sin tocar disco (v4.4): permite
+     *  preparar todas las series y decidir antes de escribir
+     *  ninguna (vinculacion todo o nada). */
+    private static Series computeMerge(int series, Series s, Series in,
+                                       boolean overwrite,
+                                       MergeResult result) {
         Integer[] order = new Integer[in.n];
         for (int i = 0; i < in.n; i++) order[i] = i;
         final Series fin = in;
@@ -474,14 +920,46 @@ public class Archive {
                 i++;
             } else if (i >= s.n || in.tMin[order[j]] < s.tMin[i]) {
                 int k = order[j++];
-                while (j < order.length && in.tMin[order[j]] == in.tMin[k]) k = order[j++];
+                while (j < order.length
+                        && in.tMin[order[j]] == in.tMin[k]) {
+                    int dup = order[j++];
+                    // Duplicado entrante: gana el que trae dato real,
+                    // nunca un centinela tardio pisa un valor.
+                    int bM = series == SERIES_PRESSURE ? 65535 : NO_HUM;
+                    int mergedA = pick(in.a[k], in.a[dup], false, NO_TEMP);
+                    int mergedB = pick(in.b[k], in.b[dup], false, bM);
+                    if (mergedA != in.a[k] || mergedB != in.b[k]) {
+                        Series tmpIn = in;
+                        // No mutar la serie entrante: sintetizar en
+                        // las variables de salida mas abajo via k=dup
+                        // solo si dup aporta todo; si aporta parte,
+                        // se combinan a/b tras el bucle.
+                        k = dup;
+                        in = copyOf(tmpIn);
+                        in.a[k] = mergedA;
+                        in.b[k] = mergedB;
+                    }
+                }
                 tt = in.tMin[k]; aa = in.a[k]; bb = in.b[k]; hh = in.hist[k];
                 result.added++;
                 int bMissNew = series == SERIES_PRESSURE ? 65535 : NO_HUM;
                 if (aa != NO_TEMP || bb != bMissNew) result.addedWithData++;
             } else {
                 int k = order[j++];
-                while (j < order.length && in.tMin[order[j]] == in.tMin[k]) k = order[j++];
+                while (j < order.length
+                        && in.tMin[order[j]] == in.tMin[k]) {
+                    int dup = order[j++];
+                    int bM = series == SERIES_PRESSURE ? 65535 : NO_HUM;
+                    int mergedA = pick(in.a[k], in.a[dup], false, NO_TEMP);
+                    int mergedB = pick(in.b[k], in.b[dup], false, bM);
+                    if (mergedA != in.a[k] || mergedB != in.b[k]) {
+                        Series tmpIn = in;
+                        k = dup;
+                        in = copyOf(tmpIn);
+                        in.a[k] = mergedA;
+                        in.b[k] = mergedB;
+                    }
+                }
                 tt = s.tMin[i];
                 int bMissing = series == SERIES_PRESSURE ? 65535 : NO_HUM;
                 // Conflicto (v3.1): ambos valores reales y distintos
@@ -521,25 +999,7 @@ public class Archive {
             out.tMin[out.n] = tt; out.a[out.n] = aa; out.b[out.n] = bb;
             out.hist[out.n] = hh; out.n++;
         }
-        out.formatVersion = FORMAT_V2;
-        try {
-            writeAtomic(fileFor(station, series), encode(series, out));
-            cache.put(station + "/" + series, out);
-            lastWriteError = null;
-        } catch (Exception e) {
-            lastWriteError = "No se pudo guardar la serie " + series + " de "
-                    + station + ": " + e.getMessage();
-            integrity.add(lastWriteError);
-            // v4.1: contar solo lo que quedo guardado. La cache no
-            // se actualizo, asi que nada de esta fusion esta en el
-            // archivo: added/completed a cero y fallo visible.
-            result.written = false;
-            result.error = lastWriteError;
-            result.added = 0;
-            result.addedWithData = 0;
-            result.completed = 0;
-        }
-        return result;
+        return out;
     }
 
     // ---------- Editor de puntos (v3.3) ----------
@@ -562,11 +1022,26 @@ public class Archive {
      * Cambia los valores (a, b) de la muestra de esa serie en ese
      * minuto epoch. Si no existe, found=false y no se toca nada.
      */
-    public synchronized EditResult editPoint(String station, int series,
+    public EditResult editPoint(String station, int series,
+                                             long tMin, int newA, int newB) {
+        GLOBAL_LOCK.lock();
+        try {
+            return editPointLocked(station, series, tMin, newA, newB);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private EditResult editPointLocked(String station, int series,
                                              long tMin, int newA, int newB) {
         EditResult r = new EditResult();
         station = sanitizeStation(station);
         Series s = load(station, series);
+        if (loadProblems.containsKey(station + "/" + series)) {
+            lastWriteError = "serie no legible sin riesgo; "
+                    + "no se edita encima";
+            return r;
+        }
         for (int i = 0; i < s.n; i++) {
             if (s.tMin[i] != tMin) continue;
             r.found = true;
@@ -583,11 +1058,26 @@ public class Archive {
      * Borra la muestra de esa serie en ese minuto epoch, dejando
      * hueco. Si no existe, found=false y no se toca nada.
      */
-    public synchronized EditResult deletePoint(String station, int series,
+    public EditResult deletePoint(String station, int series,
+                                               long tMin) {
+        GLOBAL_LOCK.lock();
+        try {
+            return deletePointLocked(station, series, tMin);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private EditResult deletePointLocked(String station, int series,
                                                long tMin) {
         EditResult r = new EditResult();
         station = sanitizeStation(station);
         Series s = load(station, series);
+        if (loadProblems.containsKey(station + "/" + series)) {
+            lastWriteError = "serie no legible sin riesgo; "
+                    + "no se borra encima";
+            return r;
+        }
         for (int i = 0; i < s.n; i++) {
             if (s.tMin[i] != tMin) continue;
             r.found = true;
@@ -627,12 +1117,14 @@ public class Archive {
         try {
             writeAtomic(fileFor(station, series), encode(series, out));
             cache.put(station + "/" + series, out);
+            loadProblems.remove(station + "/" + series);
+            bumpGeneration();
             lastWriteError = null;
             return true;
         } catch (Exception e) {
             lastWriteError = "No se pudo guardar la serie " + series
                     + " de " + station + ": " + e.getMessage();
-            integrity.add(lastWriteError);
+            addIntegrity(lastWriteError);
             return false;
         }
     }
@@ -665,19 +1157,362 @@ public class Archive {
         }
     }
 
-    public synchronized int exportCsv(java.io.OutputStream out, ZoneId zone,
+    public int exportCsv(java.io.OutputStream out, ZoneId zone,
+                                      Map<String, String> stationNames,
+                                      Map<Integer, String> sensorNames)
+            throws Exception {
+        GLOBAL_LOCK.lock();
+        try {
+            return exportCsvLocked(out, zone, stationNames, sensorNames);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private int exportCsvLocked(java.io.OutputStream out, ZoneId zone,
                                       Map<String, String> stationNames,
                                       Map<Integer, String> sensorNames)
             throws Exception {
         return exportCsv(out, zone, stationNames, sensorNames, null);
     }
 
-    public synchronized int exportCsv(java.io.OutputStream out, ZoneId zone,
-                                      Map<String, String> stationNames,
-                                      Map<Integer, String> sensorNames,
-                                      ExportListener listener)
+    /** Foto coherente del archivo para exportar (v4.6): series,
+     *  recuento de ESA foto y ficheros corruptos/interrumpidos que
+     *  quedarian fuera, para no anunciar exito omitiendolos. */
+    public static class Snapshot {
+        public final Map<String, Series[]> series =
+                new HashMap<String, Series[]>();
+        public final List<String> corruptOmitted =
+                new ArrayList<String>();
+        public long samples = 0;
+        public int stationsWithData = 0;
+        public String warning() {
+            if (corruptOmitted.isEmpty()) return null;
+            return "Ojo: " + corruptOmitted.size()
+                    + " elemento(s) NO van en la exportacion "
+                    + "(corruptos, interrumpidos, respaldo pendiente, "
+                    + "copia preparada, diario, restos o legado) y se "
+                    + "conservan en la app: "
+                    + corruptOmitted;
+        }
+    }
+
+    /** Resultado de exportar, con el recuento de la foto (v4.6). */
+    public static class ExportResult {
+        public int series = 0;
+        public long samples = 0;
+        public int rows = 0;
+        public String warning = null;
+    }
+
+    /** Ficheros apartados que una exportacion no incluye. */
+    public List<String> corruptFiles() {
+        GLOBAL_LOCK.lock();
+        try {
+            return corruptFilesLocked();
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private List<String> corruptFilesLocked() {
+        return omittedFromExport();
+    }
+
+    /**
+     * Todo lo que una exportacion NO incluye (v4.7): antes solo se
+     * avisaba de corruptos/interrumpidos dentro de estaciones/;
+     * el respaldo pendiente, la copia preparada, el diario, los
+     * restos de «Sustituir conservando» y el legado de la raiz
+     * (serie_*.bin, historico_canal*.csv) se omitian en silencio y
+     * el usuario podia creer que la copia era completa.
+     */
+    public List<String> omittedFromExport() {
+        GLOBAL_LOCK.lock();
+        try {
+            return omittedFromExportLocked();
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private List<String> omittedFromExportLocked() {
+        List<String> out = new ArrayList<String>();
+        File sd = stationsDir();
+        File[] stations = sd.listFiles();
+        if (stations != null) {
+            for (File st : stations) {
+                File[] kids = st.listFiles();
+                if (kids == null) continue;
+                for (File k : kids) {
+                    String n = k.getName();
+                    if (!n.matches("serie_[0-9]{1,2}\\.bin")) {
+                        out.add(st.getName() + "/" + n);
+                    }
+                }
+            }
+        }
+        File[] root = dir.listFiles();
+        if (root != null) {
+            for (File k : root) {
+                String n = k.getName();
+                if ("estaciones".equals(n)) continue;
+                String why;
+                if (pendingAsides.contains(n)) {
+                    why = "respaldo/restos pendiente de ofrecer";
+                } else if (n.startsWith("respaldo_previo_")) {
+                    why = new File(k, "restos").isDirectory()
+                            ? "restos de una sustitucion conservados"
+                            : "respaldo anterior apartado";
+                } else if ("restauracion_en_curso".equals(n)) {
+                    why = "copia preparada de una sustitucion";
+                } else if ("restauracion.txt".equals(n)) {
+                    why = "diario de restauracion";
+                } else if (n.matches("serie_[0-9]{1,2}\\.bin.*")) {
+                    why = "legado sin migrar";
+                } else if (n.startsWith("historico_canal")
+                        && n.contains(".csv")) {
+                    why = "CSV legado v1 sin migrar";
+                } else {
+                    why = "no forma parte del archivo exportable";
+                }
+                out.add(n + " (" + why + ")");
+            }
+        }
+        for (Map.Entry<String, String> e : loadProblems.entrySet()) {
+            out.add(e.getKey() + " (" + e.getValue() + ")");
+        }
+        Collections.sort(out);
+        return out;
+    }
+
+    private synchronized Snapshot snapshotAll() {
+        Snapshot snap = new Snapshot();
+        for (String st : stations()) {
+            Series[] arr = new Series[SERIES_PRESSURE + 1];
+            boolean has = false;
+            for (int ser = 0; ser <= SERIES_PRESSURE; ser++) {
+                arr[ser] = copyOf(load(st, ser));
+                snap.samples += arr[ser].n;
+                if (arr[ser].n > 0) has = true;
+            }
+            if (has) snap.stationsWithData++;
+            snap.series.put(st, arr);
+        }
+        snap.corruptOmitted.addAll(omittedFromExport());
+        return snap;
+    }
+
+    /** Copia preparada y validada, aun sin abrir el destino (v4.6):
+     *  validar ANTES de truncar el fichero SAF elegido. */
+    public static class PreparedBackup {
+        Snapshot snapshot;
+        byte[] manifest;
+        List<String> entryStations = new ArrayList<String>();
+        List<Integer> entrySeries = new ArrayList<Integer>();
+        public long samples = 0;
+        public int seriesCount() { return entryStations.size(); }
+        public String warning() { return snapshot.warning(); }
+    }
+
+    public PreparedBackup prepareBackup(
+            Map<String, String> stationNames,
+            ExportListener listener) throws Exception {
+        GLOBAL_LOCK.lock();
+        try {
+            return prepareBackupLocked(stationNames, listener);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private PreparedBackup prepareBackupLocked(
+            Map<String, String> stationNames,
+            ExportListener listener) throws Exception {
+        Snapshot snapshot = snapshotAll();
+        List<String> sts = new ArrayList<String>(snapshot.series.keySet());
+        Collections.sort(sts);
+        StringBuilder man = new StringBuilder();
+        man.append("copia-archivo-bar218hg\nversion=1\n");
+        man.append("exportado=").append(System.currentTimeMillis()).append('\n');
+        for (String st : sts) {
+            String name = stationNames != null ? stationNames.get(st) : null;
+            man.append("estacion ").append(st);
+            if (name != null) {
+                man.append(' ').append(name.replace('\n', ' ')
+                        .replace('\r', ' '));
+            }
+            man.append('\n');
+        }
+        if (snapshot.warning() != null) {
+            man.append("aviso ").append(snapshot.warning()
+                    .replace('\n', ' ')).append('\n');
+        }
+        byte[] manifest = man.toString().getBytes("UTF-8");
+        if (manifest.length > MAX_BACKUP_MANIFEST_BYTES) {
+            throw new Exception("el manifiesto de la copia supera el "
+                    + "limite admitido; no se ha exportado nada");
+        }
+        PreparedBackup prep = new PreparedBackup();
+        prep.snapshot = snapshot;
+        prep.manifest = manifest;
+        prep.samples = snapshot.samples;
+        long totalBytes = manifest.length;
+        long totalSamples = 0;
+        int validateTotal = sts.size() * (SERIES_PRESSURE + 1);
+        int validateDone = 0;
+        for (String st : sts) {
+            for (int ser = 0; ser <= SERIES_PRESSURE; ser++) {
+                checkExport(listener, "Comprobando la copia",
+                        validateDone, validateTotal);
+                validateDone++;
+                Series v = snapshot.series.get(st)[ser];
+                if (v.n == 0) continue;
+                if (snapshot.stationsWithData > MAX_BACKUP_STATIONS) {
+                    throw new Exception("el archivo tiene mas de "
+                            + MAX_BACKUP_STATIONS + " estaciones; "
+                            + "no se ha exportado nada");
+                }
+                totalSamples += v.n;
+                if (totalSamples > MAX_BACKUP_SAMPLES) {
+                    throw new Exception("el archivo supera las "
+                            + MAX_BACKUP_SAMPLES + " muestras que admite "
+                            + "una copia; no se ha exportado nada");
+                }
+                byte[] encoded;
+                try {
+                    encoded = encode(ser, v);
+                } catch (IllegalStateException bad) {
+                    throw new Exception("una serie no se puede "
+                            + "exportar sin perder datos: "
+                            + bad.getMessage()
+                            + "; no se ha exportado nada");
+                }
+                // Round-trip: lo exportado debe releerse identico.
+                Decoded back = decode(encoded, ser);
+                if (!back.headerOk || back.discardedBytes > 0
+                        || !seriesEqual(v, back.series)) {
+                    throw new Exception("una serie no verifica al "
+                            + "releerla; no se ha exportado nada");
+                }
+                if (encoded.length > MAX_BACKUP_ENTRY_BYTES) {
+                    throw new Exception("una serie supera el tamano "
+                            + "maximo por serie de una copia; "
+                            + "no se ha exportado nada");
+                }
+                totalBytes += encoded.length;
+                if (totalBytes > MAX_BACKUP_BYTES) {
+                    throw new Exception("el archivo supera el tamano "
+                            + "maximo de una copia; "
+                            + "no se ha exportado nada");
+                }
+                prep.entryStations.add(st);
+                prep.entrySeries.add(ser);
+            }
+        }
+        if (1 + prep.entryStations.size() > MAX_BACKUP_ENTRIES) {
+            throw new Exception("el archivo tiene demasiadas series "
+                    + "para una copia; no se ha exportado nada");
+        }
+        if (prep.entryStations.isEmpty() || totalSamples == 0) {
+            throw new Exception("el historico esta vacio; "
+                    + "no hay nada que exportar");
+        }
+        prep.samples = totalSamples;
+        return prep;
+    }
+
+    public ExportResult exportPreparedBackup(PreparedBackup prep,
+            java.io.OutputStream out,
+            ExportListener listener) throws Exception {
+        GLOBAL_LOCK.lock();
+        try {
+            return exportPreparedBackupLocked(prep, out, listener);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private ExportResult exportPreparedBackupLocked(PreparedBackup prep,
+            java.io.OutputStream out,
+            ExportListener listener) throws Exception {
+        checkExport(listener, "Exportando copia", 0,
+                prep.entryStations.size());
+        ZipOutputStream zip = new ZipOutputStream(out);
+        zip.putNextEntry(new ZipEntry("manifiesto.txt"));
+        zip.write(prep.manifest);
+        zip.closeEntry();
+        for (int i = 0; i < prep.entryStations.size(); i++) {
+            checkExport(listener, "Exportando copia", i,
+                    prep.entryStations.size());
+            int ser = prep.entrySeries.get(i);
+            Series v = prep.snapshot.series
+                    .get(prep.entryStations.get(i))[ser];
+            zip.putNextEntry(new ZipEntry("estaciones/"
+                    + prep.entryStations.get(i) + "/serie_" + ser + ".bin"));
+            zip.write(encode(ser, v));
+            zip.closeEntry();
+        }
+        checkExport(listener, "Exportando copia",
+                prep.entryStations.size(), prep.entryStations.size());
+        zip.finish();
+        zip.flush();
+        ExportResult r = new ExportResult();
+        r.series = prep.entryStations.size();
+        r.samples = prep.samples;
+        r.warning = prep.warning();
+        return r;
+    }
+
+    /** CSV preparado (foto) antes de abrir el destino (v4.6). */
+    public static class PreparedCsv {
+        Snapshot snapshot;
+        public long samples = 0;
+        public String warning() { return snapshot.warning(); }
+    }
+
+    public PreparedCsv prepareCsv(ExportListener listener)
             throws Exception {
-        flush();
+        GLOBAL_LOCK.lock();
+        try {
+            return prepareCsvLocked(listener);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private PreparedCsv prepareCsvLocked(ExportListener listener)
+            throws Exception {
+        checkExport(listener, "Comprobando el CSV", 0, 1);
+        PreparedCsv prep = new PreparedCsv();
+        prep.snapshot = snapshotAll();
+        prep.samples = prep.snapshot.samples;
+        if (prep.samples == 0 && prep.snapshot.corruptOmitted.isEmpty()) {
+            throw new Exception("el historico esta vacio; "
+                    + "no hay nada que exportar");
+        }
+        checkExport(listener, "Comprobando el CSV", 1, 1);
+        return prep;
+    }
+
+    public ExportResult exportPreparedCsv(PreparedCsv prep,
+            java.io.OutputStream out, ZoneId zone,
+            Map<String, String> stationNames,
+            Map<Integer, String> sensorNames,
+            ExportListener listener) throws Exception {
+        GLOBAL_LOCK.lock();
+        try {
+            return exportPreparedCsvLocked(prep, out, zone, stationNames, sensorNames, listener);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private ExportResult exportPreparedCsvLocked(PreparedCsv prep,
+            java.io.OutputStream out, ZoneId zone,
+            Map<String, String> stationNames,
+            Map<Integer, String> sensorNames,
+            ExportListener listener) throws Exception {
         java.io.BufferedWriter w = new java.io.BufferedWriter(
                 new java.io.OutputStreamWriter(out, "UTF-8"));
         w.write("estacion,fecha_utc,fecha_local,serie,temperatura_c,humedad_pct,"
@@ -685,7 +1520,9 @@ public class Archive {
         java.time.format.DateTimeFormatter fmt =
                 java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm");
         int rows = 0;
-        List<String> csvStations = stations();
+        List<String> csvStations =
+                new ArrayList<String>(prep.snapshot.series.keySet());
+        Collections.sort(csvStations);
         int csvTotal = csvStations.size() * (SERIES_PRESSURE + 1);
         int csvDone = 0;
         for (String station : csvStations) {
@@ -694,12 +1531,18 @@ public class Archive {
             for (int s = 0; s <= SERIES_PRESSURE; s++) {
                 checkExport(listener, "Exportando CSV", csvDone, csvTotal);
                 csvDone++;
-                Series v = load(station, s);
+                Series v = prep.snapshot.series.get(station)[s];
                 String name = s == SERIES_PRESSURE ? "presion"
                         : sensorNames != null && sensorNames.containsKey(s)
                           ? sensorNames.get(s)
                           : s == 0 ? "interior" : "canal" + s;
                 for (int i = 0; i < v.n; i++) {
+                    // v4.6: cancelacion tambien por filas, no solo
+                    // por serie: una serie enorme no bloquea Cancelar.
+                    if ((rows & 511) == 0) {
+                        checkExport(listener, "Exportando CSV",
+                                csvDone, csvTotal);
+                    }
                     Instant inst = Instant.ofEpochSecond(v.tMin[i] * 60);
                     StringBuilder sb = new StringBuilder();
                     sb.append(csvCell(stName)).append(',');
@@ -730,133 +1573,88 @@ public class Archive {
             }
         }
         w.flush();
-        return rows;
+        ExportResult r = new ExportResult();
+        r.rows = rows;
+        r.samples = prep.samples;
+        r.warning = prep.warning();
+        return r;
+    }
+
+    public int exportCsv(java.io.OutputStream out, ZoneId zone,
+                                      Map<String, String> stationNames,
+                                      Map<Integer, String> sensorNames,
+                                      ExportListener listener)
+            throws Exception {
+        GLOBAL_LOCK.lock();
+        try {
+            return exportCsvLocked(out, zone, stationNames, sensorNames, listener);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private int exportCsvLocked(java.io.OutputStream out, ZoneId zone,
+                                      Map<String, String> stationNames,
+                                      Map<Integer, String> sensorNames,
+                                      ExportListener listener)
+            throws Exception {
+        return exportPreparedCsv(prepareCsv(listener), out, zone,
+                stationNames, sensorNames, listener).rows;
     }
 
     private static String csvCell(String s) {
         if (s == null) return "";
-        if (s.contains(",") || s.contains("\"") || s.contains("\n")) {
-            return "\"" + s.replace("\"", "\"\"") + "\"";
+        String t = s;
+        int i = 0;
+        while (i < t.length() && (t.charAt(i) == ' '
+                || t.charAt(i) == '\t')) i++;
+        if (i < t.length() && "=+-@\t\r|%".indexOf(t.charAt(i)) >= 0) {
+            t = "'" + t;
         }
-        return s;
+        if (t.contains(",") || t.contains("\"") || t.contains("\n")
+                || t.contains("\r")) {
+            return "\"" + t.replace("\"", "\"\"") + "\"";
+        }
+        return t;
     }
 
-    // ---------------- Copia completa: exportar / importar ----------------
+    public int exportBackup(java.io.OutputStream out,
+                                         Map<String, String> stationNames)
+            throws Exception {
+        GLOBAL_LOCK.lock();
+        try {
+            return exportBackupLocked(out, stationNames);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
 
-    /**
-     * Exporta el archivo completo como ZIP: manifiesto.txt y
-     * estaciones/<clave>/serie_<n>.bin tal cual estan en disco (tras
-     * volcar pendientes). Devuelve el numero de series incluidas.
-     */
-    public synchronized int exportBackup(java.io.OutputStream out,
+    private int exportBackupLocked(java.io.OutputStream out,
                                          Map<String, String> stationNames)
             throws Exception {
         return exportBackup(out, stationNames, null);
     }
 
-    public synchronized int exportBackup(java.io.OutputStream out,
+    public int exportBackup(java.io.OutputStream out,
                                          Map<String, String> stationNames,
                                          ExportListener listener)
             throws Exception {
-        flush();
-        // v4.1: validar ANTES de escribir un solo byte, con los
-        // mismos limites que readBackup aplica al importar. Si el
-        // archivo los supera, no se exporta nada (nada de generar
-        // un ZIP que la propia app rechazaria al restaurarlo).
-        List<String> sts = stations();
-        StringBuilder man = new StringBuilder();
-        man.append("copia-archivo-bar218hg\nversion=1\n");
-        man.append("exportado=").append(System.currentTimeMillis()).append('\n');
-        for (String st : sts) {
-            String name = stationNames != null ? stationNames.get(st) : null;
-            man.append("estacion ").append(st);
-            if (name != null) man.append(' ').append(name.replace('\n', ' '));
-            man.append('\n');
+        GLOBAL_LOCK.lock();
+        try {
+            return exportBackupLocked(out, stationNames, listener);
+        } finally {
+            GLOBAL_LOCK.unlock();
         }
-        byte[] manifest = man.toString().getBytes("UTF-8");
-        if (manifest.length > MAX_BACKUP_MANIFEST_BYTES) {
-            throw new Exception("el manifiesto de la copia supera el "
-                    + "limite admitido; no se ha exportado nada");
-        }
-        // v4.2: no se acumula la copia entera en memoria. Primera
-        // pasada: codificar serie a serie solo para medir y validar
-        // (cada byte[] se descarta); segunda pasada al escribir:
-        // volver a codificar y escribir serie a serie. Como mucho
-        // hay una serie codificada en memoria en cada momento.
-        List<String> entryStations = new ArrayList<String>();
-        List<Integer> entrySeries = new ArrayList<Integer>();
-        java.util.Set<String> stationsWithData =
-                new java.util.HashSet<String>();
-        long totalBytes = manifest.length;
-        long totalSamples = 0;
-        int validateTotal = sts.size() * (SERIES_PRESSURE + 1);
-        int validateDone = 0;
-        for (String st : sts) {
-            for (int ser = 0; ser <= SERIES_PRESSURE; ser++) {
-                checkExport(listener, "Comprobando la copia",
-                        validateDone, validateTotal);
-                validateDone++;
-                Series v = load(st, ser);
-                if (v.n == 0) continue;
-                stationsWithData.add(st);
-                if (stationsWithData.size() > MAX_BACKUP_STATIONS) {
-                    throw new Exception("el archivo tiene mas de "
-                            + MAX_BACKUP_STATIONS + " estaciones; "
-                            + "no se ha exportado nada");
-                }
-                totalSamples += v.n;
-                if (totalSamples > MAX_BACKUP_SAMPLES) {
-                    throw new Exception("el archivo supera las "
-                            + MAX_BACKUP_SAMPLES + " muestras que admite "
-                            + "una copia; no se ha exportado nada");
-                }
-                byte[] encoded = encode(ser, v);
-                if (encoded.length > MAX_BACKUP_ENTRY_BYTES) {
-                    throw new Exception("una serie supera el tamano "
-                            + "maximo por serie de una copia; "
-                            + "no se ha exportado nada");
-                }
-                totalBytes += encoded.length;
-                if (totalBytes > MAX_BACKUP_BYTES) {
-                    throw new Exception("el archivo supera el tamano "
-                            + "maximo de una copia; "
-                            + "no se ha exportado nada");
-                }
-                entryStations.add(st);
-                entrySeries.add(ser);
-            }
-        }
-        if (1 + entryStations.size() > MAX_BACKUP_ENTRIES) {
-            throw new Exception("el archivo tiene demasiadas series "
-                    + "para una copia; no se ha exportado nada");
-        }
-        if (entryStations.isEmpty() || totalSamples == 0) {
-            // v4.2: un ZIP sin series no se puede reabrir (la propia
-            // importacion lo rechaza); bloquear antes de escribir.
-            throw new Exception("el historico esta vacio; "
-                    + "no hay nada que exportar");
-        }
-        checkExport(listener, "Exportando copia", 0,
-                entryStations.size());
-        ZipOutputStream zip = new ZipOutputStream(out);
-        zip.putNextEntry(new ZipEntry("manifiesto.txt"));
-        zip.write(manifest);
-        zip.closeEntry();
-        for (int i = 0; i < entryStations.size(); i++) {
-            checkExport(listener, "Exportando copia", i,
-                    entryStations.size());
-            int ser = entrySeries.get(i);
-            Series v = load(entryStations.get(i), ser);
-            zip.putNextEntry(new ZipEntry("estaciones/"
-                    + entryStations.get(i) + "/serie_" + ser + ".bin"));
-            zip.write(encode(ser, v));
-            zip.closeEntry();
-        }
-        checkExport(listener, "Exportando copia",
-                entryStations.size(), entryStations.size());
-        zip.finish();
-        zip.flush();
-        return entryStations.size();
+    }
+
+    private int exportBackupLocked(java.io.OutputStream out,
+                                         Map<String, String> stationNames,
+                                         ExportListener listener)
+            throws Exception {
+        // Validar la foto entera antes de escribir un solo byte.
+        return exportPreparedBackup(
+                prepareBackup(stationNames, listener), out,
+                listener).series;
     }
 
     /** Copia leida y validada, aun sin aplicar. */
@@ -886,7 +1684,7 @@ public class Archive {
      * entradas fuera de la lista blanca, rutas con .., tamanos
      * desmesurados o series que no decodifican limpias enteras.
      */
-    public synchronized Backup readBackup(java.io.InputStream in) throws Exception {
+    public Backup readBackup(java.io.InputStream in) throws Exception { // sin cerrojo: no toca estado
         Backup backup = new Backup();
         ZipInputStream zip = new ZipInputStream(in);
         ZipEntry entry;
@@ -992,19 +1790,43 @@ public class Archive {
 
     /** Fusiona la copia con el archivo actual, sin duplicar.
      *  Devuelve solo las muestras que quedaron guardadas. */
-    public synchronized int importBackupMerge(Backup backup) {
+    public int importBackupMerge(Backup backup) {
+        GLOBAL_LOCK.lock();
+        try {
+            return importBackupMergeLocked(backup);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private int importBackupMergeLocked(Backup backup) {
         return importBackupMergeWithReport(backup).added;
     }
 
     /** Como importBackupMerge, avisando si la fusion fue parcial
      *  porque alguna serie no se pudo guardar (v4.1). */
-    public synchronized BackupMergeResult importBackupMergeWithReport(
+    public BackupMergeResult importBackupMergeWithReport(
             Backup backup) {
+        GLOBAL_LOCK.lock();
+        try {
+            return importBackupMergeWithReportLocked(backup);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private BackupMergeResult importBackupMergeWithReportLocked(
+            Backup backup) {
+        // Sin cerrojo durante toda la fusion (v4.6): cada serie se
+        // fusiona bajo su cerrojo y la UI no espera a la copia entera.
         BackupMergeResult result = new BackupMergeResult();
         for (Map.Entry<String, Map<Integer, Series>> e : backup.data.entrySet()) {
             for (Map.Entry<Integer, Series> se : e.getValue().entrySet()) {
                 MergeResult r = mergeSeriesWithReport(
                         e.getKey(), se.getKey(), se.getValue(), false);
+                result.conflicts += r.conflicts;
+                result.completed += r.completed;
+                result.unchanged += r.unchanged;
                 if (r.written) {
                     result.added += r.added;
                     result.seriesOk++;
@@ -1016,6 +1838,18 @@ public class Archive {
                 }
             }
         }
+        // v4.6: avisar si la fusion deja un archivo no exportable.
+        Snapshot snap = snapshotAll();
+        if (snap.stationsWithData > MAX_BACKUP_STATIONS
+                || snap.samples > MAX_BACKUP_SAMPLES) {
+            result.warning = "Ojo: tras fusionar, el archivo tiene "
+                    + snap.stationsWithData + " estaciones y "
+                    + snap.samples + " muestras; supera los limites "
+                    + "de una copia (" + MAX_BACKUP_STATIONS
+                    + " estaciones, " + MAX_BACKUP_SAMPLES
+                    + " muestras) y no se podra exportar entero "
+                    + "hasta vincular o reducir estaciones.";
+        }
         return result;
     }
 
@@ -1023,8 +1857,10 @@ public class Archive {
     public static class LinkResult {
         public int added = 0;
         public int conflicts = 0;
+        public int completed = 0;
         public int seriesOk = 0;
         public int seriesFailed = 0;
+        public int extrasPreserved = 0;
         public boolean sourceRemoved = false;
         public String error = null;
         public boolean linked() {
@@ -1032,17 +1868,39 @@ public class Archive {
         }
     }
 
+    /** Lectura sin mutar (v4.6): decodifica el fichero tal cual,
+     *  sin reparar, apartar ni cachear. Null si no verifica limpio. */
+    private Series loadReadOnly(String station, int series) {
+        File f = fileFor(station, series);
+        if (!f.exists()) return new Series();
+        try {
+            Decoded d = decode(readAll(f), series);
+            if (!d.headerOk || d.discardedBytes > 0) return null;
+            return d.series;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     /**
-     * Vincula el historico de una estacion importada (otra clave,
-     * p. ej. al cambiar de movil la sal cambia y la misma estacion
-     * genera otra clave) con la estacion actual: fusiona serie a
-     * serie en la actual sin compartir ni necesitar la direccion
-     * Bluetooth. La estacion de origen solo se elimina despues de
-     * verificar en disco que la actual contiene todas sus marcas;
-     * si hay conflictos o fallos de escritura, el origen se
-     * conserva entero y se informa.
+     * Vincula el historico de una estacion importada con la actual,
+     * todo o nada (v4.6): preparar no muta nada (lectura sin
+     * reparar), un centinela de origen frente a un valor de destino
+     * vincula conservando el valor, una tercera estacion corrupta
+     * no rompe la verificacion, y los ficheros .corrupto-* del
+     * origen se conservan en destino, nunca se borran.
      */
-    public synchronized LinkResult linkStation(String sourceKey,
+    public LinkResult linkStation(String sourceKey,
+                                               String targetKey) {
+        GLOBAL_LOCK.lock();
+        try {
+            return linkStationLocked(sourceKey, targetKey);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private LinkResult linkStationLocked(String sourceKey,
                                                String targetKey) {
         LinkResult result = new LinkResult();
         String source = sanitizeStation(sourceKey);
@@ -1055,54 +1913,139 @@ public class Archive {
             result.error = "todavia no hay una estacion actual conocida";
             return result;
         }
-        if (totalSamples(source) == 0) {
+        Series[] sourceSeries = new Series[SERIES_PRESSURE + 1];
+        Series[] previous = new Series[SERIES_PRESSURE + 1];
+        Series[] prepared = new Series[SERIES_PRESSURE + 1];
+        boolean[] hadFile = new boolean[SERIES_PRESSURE + 1];
+        long sourceSamples = 0;
+        for (int ser = 0; ser <= SERIES_PRESSURE; ser++) {
+            sourceSeries[ser] = loadReadOnly(source, ser);
+            previous[ser] = loadReadOnly(target, ser);
+            if (sourceSeries[ser] == null || previous[ser] == null) {
+                result.error = "una serie de origen o destino no "
+                        + "verifica limpia (serie " + ser
+                        + "); no se ha tocado nada";
+                return result;
+            }
+            sourceSamples += sourceSeries[ser].n;
+            hadFile[ser] = fileFor(target, ser).exists();
+        }
+        if (sourceSamples == 0) {
             result.error = "esa estacion no tiene muestras archivadas";
             return result;
         }
         for (int ser = 0; ser <= SERIES_PRESSURE; ser++) {
-            Series in = copyOf(load(source, ser));
-            if (in.n == 0) continue;
-            MergeResult r = mergeSeriesWithReport(target, ser, in, false);
-            if (r.written) {
-                result.added += r.added;
-                result.conflicts += r.conflicts;
-                result.seriesOk++;
-            } else {
-                result.seriesFailed++;
-                if (result.error == null) result.error = r.error;
-            }
-        }
-        if (result.seriesFailed > 0 || result.conflicts > 0) {
-            integrity.add("Vinculacion de " + source + " a " + target
-                    + " no completada (" + result.seriesFailed
-                    + " series sin guardar, " + result.conflicts
-                    + " conflictos); estacion de origen conservada");
-            return result;
-        }
-        // Verificar en disco: cada marca del origen esta en el destino.
-        Map<String, Integer> disk = verifyTreeMap(stationsDir());
-        if (disk == null) {
-            result.error = "no se pudo verificar el archivo en disco";
-            return result;
-        }
-        for (int ser = 0; ser <= SERIES_PRESSURE; ser++) {
-            Series in = load(source, ser);
-            if (in.n == 0) continue;
-            Integer onDisk = disk.get(target + "/" + ser);
-            Series outSeries = load(target, ser);
-            if (onDisk == null || onDisk.intValue() != outSeries.n) {
-                result.error = "la verificacion en disco no coincide";
+            if (sourceSeries[ser].n == 0) continue;
+            MergeResult r = new MergeResult();
+            prepared[ser] = computeMerge(ser, previous[ser],
+                    sourceSeries[ser], false, r);
+            result.added += r.added;
+            result.conflicts += r.conflicts;
+            result.completed += r.completed;
+            result.seriesOk++;
+            // Validar codificacion antes de escribir ninguna.
+            try {
+                encode(ser, prepared[ser]);
+            } catch (IllegalStateException bad) {
+                result.error = bad.getMessage()
+                        + "; no se ha tocado nada";
+                result.added = 0;
+                result.seriesOk = 0;
                 return result;
             }
-            for (int i = 0; i < in.n; i++) {
-                if (Arrays.binarySearch(outSeries.tMin, 0,
-                        outSeries.n, in.tMin[i]) < 0) {
-                    result.error = "falta una muestra tras vincular";
-                    return result;
+        }
+        if (result.conflicts > 0) {
+            result.added = 0;
+            result.seriesOk = 0;
+            addIntegrity("Vinculacion de " + source + " a " + target
+                    + " no realizada: " + result.conflicts
+                    + " conflictos; no se ha tocado ninguna serie "
+                    + "de destino y el origen se conserva");
+            return result;
+        }
+        int writtenUpTo = -1;
+        for (int ser = 0; ser <= SERIES_PRESSURE; ser++) {
+            if (prepared[ser] == null) continue;
+            if (!writeSeries(target, ser, prepared[ser])) {
+                result.seriesFailed++;
+                result.error = lastWriteError;
+                boolean undone = rollbackLink(target, prepared,
+                        previous, hadFile, writtenUpTo);
+                result.added = 0;
+                result.seriesOk = 0;
+                addIntegrity("Vinculacion de " + source + " a "
+                        + target + " fallida al guardar; destino "
+                        + (undone ? "devuelto a su estado anterior"
+                                : "NO se pudo devolver entero a su "
+                                        + "estado anterior")
+                        + "; origen conservado");
+                return result;
+            }
+            writtenUpTo = ser;
+        }
+        // Verificar SOLO las series esperadas en disco (una tercera
+        // estacion corrupta no debe romper esto tras escribir) y
+        // cada dato real del origen con su valor; un centinela de
+        // origen puede quedar completado por el destino.
+        for (int ser = 0; ser <= SERIES_PRESSURE; ser++) {
+            if (prepared[ser] == null) continue;
+            Series onDisk = loadReadOnly(target, ser);
+            boolean ok = onDisk != null
+                    && seriesEqual(prepared[ser], onDisk);
+            if (ok) {
+                int bMiss = ser == SERIES_PRESSURE ? 65535 : NO_HUM;
+                Series in = sourceSeries[ser];
+                for (int i = 0; i < in.n && ok; i++) {
+                    int at = Arrays.binarySearch(onDisk.tMin, 0,
+                            onDisk.n, in.tMin[i]);
+                    if (at < 0
+                            || (in.a[i] != NO_TEMP
+                                && onDisk.a[at] != in.a[i])
+                            || (in.b[i] != bMiss
+                                && onDisk.b[at] != in.b[i])) {
+                        ok = false;
+                    }
                 }
             }
+            if (!ok) {
+                boolean undone = rollbackLink(target, prepared,
+                        previous, hadFile, writtenUpTo);
+                result.error = "la verificacion en disco no coincide; "
+                        + "origen conservado y destino "
+                        + (undone ? "devuelto a su estado anterior"
+                                  : "NO devuelto entero");
+                result.added = 0;
+                result.seriesOk = 0;
+                return result;
+            }
         }
+        // Conservar extras del origen (.corrupto-*, .interrumpido-*,
+        // temporales): se mueven a destino, nunca se borran.
         File sourceDir = stationDir(source);
+        File targetDir = stationDir(target);
+        targetDir.mkdirs();
+        File[] kids = sourceDir.listFiles();
+        if (kids != null) {
+            for (File k : kids) {
+                String n = k.getName();
+                boolean isSeries = n.matches("serie_[0-9]{1,2}\\.bin");
+                if (isSeries) continue;
+                File dest = new File(targetDir,
+                        "vinculado_" + source + "_" + n);
+                int suffix = 1;
+                while (dest.exists()) {
+                    dest = new File(targetDir, "vinculado_" + source
+                            + "_" + (++suffix) + "_" + n);
+                }
+                if (!k.renameTo(dest)) {
+                    result.error = "vinculado y verificado, pero no "
+                            + "se pudo conservar " + n
+                            + " del origen; el origen no se elimina";
+                    return result;
+                }
+                result.extrasPreserved++;
+            }
+        }
         if (!deleteTree(sourceDir) || sourceDir.exists()) {
             result.error = "vinculado, pero no se pudo eliminar la "
                     + "estacion de origen; queda duplicada";
@@ -1110,13 +2053,36 @@ public class Archive {
         }
         for (int ser = 0; ser <= SERIES_PRESSURE; ser++) {
             cache.remove(source + "/" + ser);
+            loadProblems.remove(source + "/" + ser);
         }
         if (currentStation.equals(source)) currentStation = target;
         result.sourceRemoved = true;
-        integrity.add("Historico de " + source + " vinculado a "
+        bumpGeneration();
+        addIntegrity("Historico de " + source + " vinculado a "
                 + target + " y verificado (" + result.added
-                + " muestras nuevas)");
+                + " muestras nuevas"
+                + (result.extrasPreserved > 0
+                        ? ", " + result.extrasPreserved
+                                + " fichero(s) apartado(s) conservados"
+                        : "") + ")");
         return result;
+    }
+
+    private boolean rollbackLink(String target, Series[] prepared,
+                                 Series[] previous, boolean[] hadFile,
+                                 int writtenUpTo) {
+        boolean undone = true;
+        for (int u = 0; u <= writtenUpTo; u++) {
+            if (prepared[u] == null) continue;
+            if (hadFile[u]) {
+                undone = writeSeries(target, u, previous[u]) && undone;
+            } else {
+                File f = fileFor(target, u);
+                undone = (!f.exists() || f.delete()) && undone;
+                cache.remove(target + "/" + u);
+            }
+        }
+        return undone;
     }
 
     /**
@@ -1139,22 +2105,102 @@ public class Archive {
      * sustitucion, para no destruir ninguna de las dos copias
      * (fusionar sigue disponible).
      */
-    public synchronized String importBackupReplace(Backup backup) throws Exception {
+    public String importBackupReplace(Backup backup)
+            throws Exception {
+        GLOBAL_LOCK.lock();
+        try {
+            return importBackupReplaceLocked(backup);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private String importBackupReplaceLocked(Backup backup)
+            throws Exception {
+        return importBackupReplace(backup, false);
+    }
+
+    /** Sustituir conservando los restos de una recuperacion
+     *  anterior (v4.6): diario, copia preparada y respaldos se
+     *  apartan como un respaldo mas y se ofrecen despues; nada se
+     *  destruye en silencio. Es la salida cuando restaurar o
+     *  descartar no son posibles. */
+    public String importBackupReplace(Backup backup,
+            boolean preserveRecovery) throws Exception {
+        GLOBAL_LOCK.lock();
+        try {
+            return importBackupReplaceLocked(backup, preserveRecovery);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private String importBackupReplaceLocked(Backup backup,
+            boolean preserveRecovery) throws Exception {
         flush();
+        lastWarning = null;
         if (backup == null || backup.data.isEmpty()
                 || backup.totalSamples == 0) {
             throw new Exception("la copia no contiene ninguna muestra");
         }
-        if (pendingAside != null) {
-            throw new Exception("hay una sustitucion anterior sin "
-                    + "verificar y un archivo anterior conservado "
-                    + "pendiente de restaurar; restauralo primero "
-                    + "(fusionar sigue disponible). No se ha tocado nada");
-        }
         File staging = stagingDir();
         File journal = journalFile();
-        deleteTree(staging);
-        journal.delete();
+        scanRestosAsides();
+        boolean recoveryPending = pendingAside != null
+                || recoveryBlocked || journal.exists()
+                || staging.exists();
+        String preservedAside = null;
+        if (recoveryPending && !preserveRecovery) {
+            throw new Exception("hay una sustitucion anterior sin "
+                    + "verificar conservada (diario, copia preparada "
+                    + "o archivo anterior apartado). Restaurala, "
+                    + "descartala verificando el archivo actual, o "
+                    + "sustituye conservando esos restos "
+                    + "(fusionar sigue disponible). "
+                    + "No se ha tocado nada");
+        }
+        if (recoveryPending) {
+            // El respaldo que nombra el diario tambien entra en la
+            // cola: conservar los restos no lo deja huerfano.
+            String journalOwner = journal.exists()
+                    ? journalAsideName(journal) : null;
+            if (journalOwner != null
+                    && new File(new File(dir, journalOwner),
+                            "estaciones").isDirectory()) {
+                addPendingAside(journalOwner);
+            }
+            preservedAside = uniqueAsideName();
+            File restos = new File(new File(dir, preservedAside),
+                    "restos");
+            restos.mkdirs();
+            if (staging.exists()
+                    && !staging.renameTo(new File(restos,
+                            "restauracion_en_curso"))) {
+                throw new Exception("no se pudieron conservar los "
+                        + "restos de la recuperacion anterior; "
+                        + "no se ha tocado nada");
+            }
+            if (journal.exists()
+                    && !journal.renameTo(new File(restos,
+                            "restauracion.txt"))) {
+                // Devolver lo preparado a su sitio si se puede.
+                new File(restos, "restauracion_en_curso")
+                        .renameTo(staging);
+                throw new Exception("no se pudo conservar el diario "
+                        + "de la recuperacion anterior; "
+                        + "no se ha tocado nada");
+            }
+            syncDir(dir);
+            lastWarning = "Los restos de la recuperacion anterior "
+                    + "quedaron conservados en " + preservedAside
+                    + " y se ofreceran para restaurar.";
+            addIntegrity(lastWarning);
+            // El respaldo anterior sigue pendiente tras sustituir:
+            // se ofrece, no se poda ni se olvida.
+            addPendingAside(preservedAside);
+            recoveryBlocked = false;
+            recoveryMessage = null;
+        }
         String asideName = uniqueAsideName();
         File aside = new File(dir, asideName);
         // 1) Preparar y comprobar la copia entera, sin tocar el archivo.
@@ -1178,20 +2224,34 @@ public class Archive {
                     writeAtomic(f, encode(se.getKey(), ser));
                     Decoded d = decode(readAll(f), se.getKey());
                     if (!d.headerOk || d.discardedBytes > 0
-                            || d.series.n != ser.n) {
+                            || !seriesEqual(ser, d.series)) {
                         throw new Exception("la copia preparada no verifica: "
                                 + e.getKey() + " serie " + se.getKey());
                     }
                     stagedSamples += d.series.n;
                 }
             }
+            Map<String, Series> expectedStaged =
+                    new HashMap<String, Series>();
+            for (Map.Entry<String, Map<Integer, Series>> e
+                    : backup.data.entrySet()) {
+                for (Map.Entry<Integer, Series> se
+                        : e.getValue().entrySet()) {
+                    expectedStaged.put(sanitizeStation(e.getKey())
+                            + "/" + se.getKey(), se.getValue());
+                }
+            }
             if (stagedSamples != backup.totalSamples
-                    || verifyTree(new File(staging, "estaciones"))
-                            != backup.totalSamples) {
+                    || !treeMatches(new File(staging, "estaciones"),
+                            expectedStaged)) {
                 throw new Exception("la copia preparada no verifica: muestras");
             }
+            // v4.4: huella de todos los valores, para cotejar la
+            // restauracion tambien tras una interrupcion.
             writeAtomic(new File(staging, "COMPLETA"),
-                    ("muestras=" + stagedSamples + "\n").getBytes("UTF-8"));
+                    ("muestras=" + stagedSamples + "\nhuella="
+                            + seriesDigest(expectedStaged) + "\n")
+                            .getBytes("UTF-8"));
             syncDir(staging);
         } catch (Exception ex) {
             deleteTree(staging);
@@ -1210,6 +2270,8 @@ public class Archive {
         File sd = stationsDir();
         boolean hadCurrent = sd.exists();
         int originalSamples = hadCurrent ? verifyTree(sd) : 0;
+        Map<String, Series> originalSeries = hadCurrent
+                ? verifyTreeSeries(sd) : null;
         if (hadCurrent) {
             aside.mkdirs();
             if (!sd.renameTo(new File(aside, "estaciones"))) {
@@ -1227,12 +2289,30 @@ public class Archive {
         // 3) Poner el preparado en su sitio y VERIFICARLO en su sitio.
         boolean placed = new File(staging, "estaciones").renameTo(sd);
         syncDir(dir);
-        if (placed && verifyTree(sd) == backup.totalSamples) {
+        Map<String, Series> expectedPlaced =
+                new HashMap<String, Series>();
+        for (Map.Entry<String, Map<Integer, Series>> e
+                : backup.data.entrySet()) {
+            for (Map.Entry<Integer, Series> se
+                    : e.getValue().entrySet()) {
+                expectedPlaced.put(sanitizeStation(e.getKey())
+                        + "/" + se.getKey(), se.getValue());
+            }
+        }
+        if (placed && treeMatches(sd, expectedPlaced)) {
             try { writeJournal("hecha", asideName); } catch (Exception ignored) {}
             deleteTree(staging);
             journal.delete();
+            if (journal.exists()) {
+                lastWarning = "Archivo sustituido y verificado, "
+                        + "pero no se pudo borrar el diario de "
+                        + "restauracion; se comprobara al arrancar.";
+                addIntegrity(lastWarning);
+            }
             syncDir(dir);
             cache.clear();
+            loadProblems.clear();
+            bumpGeneration();
             pruneAsides();
             return asideName;
         }
@@ -1243,7 +2323,7 @@ public class Archive {
             if (!sd.renameTo(failed)) {
                 try { writeJournal("verificacion_fallida", asideName); }
                 catch (Exception ignored) {}
-                pendingAside = hadCurrent ? asideName : null;
+                setPendingAside(hadCurrent ? asideName : null);
                 cache.clear();
                 throw new Exception("la copia no verifico en su sitio "
                         + "y no se pudo deshacer el cambio; tu archivo "
@@ -1267,7 +2347,7 @@ public class Archive {
             // diario y se ofrece restaurarlo.
             try { writeJournal("verificacion_fallida", asideName); }
             catch (Exception ignored) {}
-            pendingAside = asideName;
+            setPendingAside(asideName);
             throw new Exception("la copia no verifico y tu archivo "
                     + "anterior tampoco verificaba; ambas copias se "
                     + "conservan apartadas y la app te ofrecera "
@@ -1275,7 +2355,8 @@ public class Archive {
         }
         if (new File(aside, "estaciones").renameTo(sd)) {
             syncDir(dir);
-            if (verifyTree(sd) == originalSamples) {
+            if (originalSeries != null
+                    && treeMatches(sd, originalSeries)) {
                 deleteTree(staging);
                 journal.delete();
                 syncDir(dir);
@@ -1289,7 +2370,7 @@ public class Archive {
         }
         try { writeJournal("verificacion_fallida", asideName); }
         catch (Exception ignored) {}
-        pendingAside = asideName;
+        setPendingAside(asideName);
         throw new Exception("la copia no verifico y el archivo anterior "
                 + "no se pudo restaurar automaticamente; se conserva "
                 + "apartado y la app te ofrecera restaurarlo");
@@ -1303,11 +2384,23 @@ public class Archive {
         while (new File(dir, name).exists()) {
             name = base + "_" + (++n);
         }
+        // v4.7: recien creado en esta sesion; la poda no lo toca
+        // aunque el reloj retroceda y su nombre parezca antiguo.
+        LAST_CREATED_ASIDE = name;
         return name;
     }
 
     /** Nombre del respaldo previo pendiente de restaurar, o null. */
-    public synchronized String pendingRestoreBackup() {
+    public String pendingRestoreBackup() {
+        GLOBAL_LOCK.lock();
+        try {
+            return pendingRestoreBackupLocked();
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private String pendingRestoreBackupLocked() {
         return pendingAside;
     }
 
@@ -1318,24 +2411,169 @@ public class Archive {
      * si el respaldo y el diario desaparecen de verdad; el archivo
      * actual no se toca.
      */
-    public synchronized boolean discardPendingBackup() {
+    /** Respaldo que nombra un diario, o null si no se puede leer. */
+    private String journalAsideName(File journal) {
+        try {
+            for (String line : new String(readAll(journal), "UTF-8")
+                    .split("\n")) {
+                if (line.startsWith("respaldo=")) {
+                    return line.substring(9).trim();
+                }
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    /** Ofrece los restos apartados que aun no esten en la cola. */
+    private void scanRestosAsides() {
+        File[] kids = dir.listFiles();
+        if (kids == null) return;
+        java.util.List<File> restos = new ArrayList<File>();
+        for (File k : kids) {
+            if (k.isDirectory()
+                    && k.getName().startsWith("respaldo_previo_")
+                    && new File(k, "restos").isDirectory()) {
+                restos.add(k);
+            }
+        }
+        Collections.sort(restos, new java.util.Comparator<File>() {
+            public int compare(File x, File y) {
+                return Long.compare(asideTime(x.getName()),
+                        asideTime(y.getName()));
+            }
+        });
+        for (File k : restos) addPendingAside(k.getName());
+    }
+
+    public boolean discardPendingBackup() {
+        GLOBAL_LOCK.lock();
+        try {
+            return discardPendingBackupLocked();
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private boolean discardPendingBackupLocked() {
         if (pendingAside == null) return false;
-        File aside = new File(dir, pendingAside);
-        if (!deleteTree(aside) || aside.exists()) {
-            integrity.add("No se pudo descartar el respaldo pendiente "
-                    + pendingAside + "; sigue conservado");
+        // v4.4 (hallazgo ALTA): nunca borrar la ultima copia util
+        // sin comprobar que el historico activo es legible y
+        // verifica entero, con muestras. Si el activo esta vacio
+        // o corrupto, el respaldo se conserva y se ofrece
+        // restaurarlo: descartarlo seria perder el historico.
+        Map<String, Series> active = verifyTreeSeries(stationsDir());
+        int activeSamples = 0;
+        if (active != null) {
+            for (Series ser : active.values()) activeSamples += ser.n;
+        }
+        if (active == null || activeSamples == 0) {
+            addIntegrity("Descartar el respaldo rechazado: el "
+                    + "historico activo no verifica o esta vacio; "
+                    + "el respaldo pendiente sigue conservado");
             return false;
         }
+        // v4.7 (A3): descartar tambien limpia la copia preparada
+        // (staging) de ESTA recuperacion; antes quedaba y bloqueaba
+        // «Sustituir» sin salida. Solo se toca el diario/staging de
+        // arriba si pertenecen a este respaldo (o no hay diario y
+        // no queda otro pendiente): los de otra recuperacion en
+        // cola se conservan y se ofrecen despues.
+        final String name = pendingAside;
         File journal = journalFile();
-        journal.delete();
-        if (journal.exists()) {
-            integrity.add("Respaldo pendiente descartado, pero no se "
-                    + "pudo borrar el diario de restauracion");
+        String journalOwner = journal.exists()
+                ? journalAsideName(journal) : null;
+        boolean cleanTop = name.equals(journalOwner)
+                || (!journal.exists() && pendingAsides.size() <= 1);
+        if (cleanTop && journal.exists()) {
+            journal.delete();
+            if (journal.exists()) {
+                addIntegrity("No se pudo borrar el diario de "
+                        + "restauracion; el respaldo pendiente sigue "
+                        + "conservado");
+                lastWarning = "No se pudo borrar el diario; el "
+                        + "respaldo sigue conservado.";
+                return false;
+            }
+        }
+        if (cleanTop && stagingDir().exists()
+                && (!deleteTree(stagingDir())
+                        || stagingDir().exists())) {
+            try {
+                writeJournal("verificacion_fallida", name);
+            } catch (Exception ignored) {}
+            lastWarning = "No se pudo borrar la copia preparada; "
+                    + "el respaldo sigue conservado.";
+            addIntegrity(lastWarning);
             return false;
         }
-        integrity.add("Respaldo pendiente descartado por el usuario: "
-                + pendingAside);
-        pendingAside = null;
+        File aside = new File(dir, name);
+        if (!deleteTree(aside) || aside.exists()) {
+            if (cleanTop) {
+                try {
+                    writeJournal("verificacion_fallida", name);
+                } catch (Exception ignored) {}
+            }
+            addIntegrity("No se pudo descartar el respaldo pendiente "
+                    + name + "; sigue conservado");
+            return false;
+        }
+        addIntegrity("Respaldo pendiente descartado por el usuario: "
+                + name);
+        removePendingAside(name);
+        recoveryBlocked = journalFile().exists()
+                || stagingDir().exists();
+        recoveryMessage = pendingAside != null
+                ? "Queda otro respaldo/restos apartado pendiente "
+                        + "de restaurar o descartar: " + pendingAside
+                : recoveryBlocked
+                        ? "Quedan restos de recuperacion conservados."
+                        : null;
+        syncDir(dir);
+        pruneAsides();
+        return true;
+    }
+
+    /** Descarta restos de recuperacion sin respaldo ofrecible
+     *  (v4.6), solo si el archivo activo verifica con muestras. */
+    public boolean discardRecovery() {
+        GLOBAL_LOCK.lock();
+        try {
+            return discardRecoveryLocked();
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private boolean discardRecoveryLocked() {
+        if (pendingAside != null) return discardPendingBackup();
+        if (!recoveryBlocked && !journalFile().exists()
+                && !stagingDir().exists()) {
+            return false;
+        }
+        Map<String, Series> active = verifyTreeSeries(stationsDir());
+        int activeSamples = 0;
+        if (active != null) {
+            for (Series ser : active.values()) activeSamples += ser.n;
+        }
+        if (active == null || activeSamples == 0) {
+            lastWarning = "El historico activo no verifica o esta "
+                    + "vacio; los restos se conservan.";
+            addIntegrity("Descartar restos rechazado: " + lastWarning);
+            return false;
+        }
+        journalFile().delete();
+        if (journalFile().exists()) {
+            lastWarning = "No se pudo borrar el diario; los "
+                    + "restos se conservan.";
+            return false;
+        }
+        if (!deleteTree(stagingDir()) || stagingDir().exists()) {
+            lastWarning = "No se pudo borrar la copia preparada; "
+                    + "se conserva.";
+            return false;
+        }
+        recoveryBlocked = false;
+        recoveryMessage = null;
         syncDir(dir);
         pruneAsides();
         return true;
@@ -1350,16 +2588,116 @@ public class Archive {
      * a su sitio (nunca borrando) y el respaldo sigue pendiente con
      * su diario.
      */
-    public synchronized boolean restorePendingBackup() {
+    /**
+     * Restaura unos restos apartados (v4.7): repone la copia
+     * preparada y el diario en su sitio y sigue la cadena hasta
+     * el respaldo que el diario nombra, restaurandolo verificado
+     * en la misma accion. Si ese respaldo ya no existe o no
+     * verifica, los restos quedan repuestos arriba como
+     * recuperacion visible (descartar verificando el activo o
+     * sustituir conservando), nunca huerfanos.
+     */
+    private boolean restoreRestosAside(String name) {
+        File aside = new File(dir, name);
+        File restos = new File(aside, "restos");
+        File restosStaging = new File(restos, "restauracion_en_curso");
+        File restosJournal = new File(restos, "restauracion.txt");
+        if (stagingDir().exists() || journalFile().exists()) {
+            lastWarning = "Ya hay una recuperacion en curso arriba; "
+                    + "los restos apartados " + name + " se "
+                    + "conservan y se ofreceran despues.";
+            addIntegrity(lastWarning);
+            return false;
+        }
+        boolean movedStaging = !restosStaging.exists()
+                || restosStaging.renameTo(stagingDir());
+        boolean movedJournal = movedStaging
+                && (!restosJournal.exists()
+                        || restosJournal.renameTo(journalFile()));
+        if (!movedStaging || !movedJournal) {
+            // Deshacer lo movido si se puede; nada se borra.
+            if (movedStaging && stagingDir().exists()
+                    && !restosStaging.exists()) {
+                stagingDir().renameTo(restosStaging);
+            }
+            lastWarning = "No se pudieron reponer los restos "
+                    + "apartados " + name + "; se conservan.";
+            addIntegrity(lastWarning);
+            return false;
+        }
+        syncDir(dir);
+        String target = journalFile().exists()
+                ? journalAsideName(journalFile()) : null;
+        deleteTree(aside);
+        removePendingAside(name);
+        addIntegrity("Restos apartados repuestos (" + name + ")"
+                + (target != null
+                        ? "; el diario nombra el respaldo " + target
+                        : "; sin diario utilizable"));
+        if (target != null
+                && new File(new File(dir, target), "estaciones")
+                        .isDirectory()) {
+            setPendingAside(target);
+            recoveryBlocked = false;
+            recoveryMessage = "Archivo anterior apartado pendiente "
+                    + "de restaurar o descartar: " + target;
+            return restorePendingBackup();
+        }
+        recoveryBlocked = true;
+        recoveryMessage = "Restos de una sustitucion anterior "
+                + "repuestos y conservados; el respaldo que nombra "
+                + "el diario ya no esta o no es restaurable. "
+                + "Salidas: descartar verificando el archivo "
+                + "actual o sustituir conservando los restos.";
+        lastWarning = recoveryMessage;
+        return false;
+    }
+
+    public boolean restorePendingBackup() {
+        GLOBAL_LOCK.lock();
+        try {
+            return restorePendingBackupLocked();
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private boolean restorePendingBackupLocked() {
         if (pendingAside == null) return false;
         File aside = new File(dir, pendingAside);
         File asideStations = new File(aside, "estaciones");
-        if (!asideStations.isDirectory()) return false;
+        if (!asideStations.isDirectory()) {
+            // v4.7 (A1): restos de «Sustituir conservando» sin
+            // estaciones propias: reponer diario+copia preparada
+            // arriba y seguir la cadena hasta el respaldo que el
+            // diario nombra. Antes devolvia false para siempre.
+            if (new File(aside, "restos").isDirectory()) {
+                return restoreRestosAside(pendingAside);
+            }
+            lastWarning = "El respaldo apartado " + pendingAside
+                    + " no contiene un archivo restaurable; se "
+                    + "conserva y puedes descartarlo verificando el "
+                    + "actual o sustituir conservando los restos.";
+            addIntegrity(lastWarning);
+            return false;
+        }
         // v4.3: validar las series recuperadas una a una, no solo
         // un total: mapa estacion/serie -> muestras, leido de disco.
-        Map<String, Integer> expectedMap = verifyTreeMap(asideStations);
-        int expected = mapTotal(expectedMap);
-        if (expectedMap == null || expected <= 0) return false;
+        Map<String, Series> expectedSeries =
+                verifyTreeSeries(asideStations);
+        int expected = 0;
+        if (expectedSeries != null) {
+            for (Series ser : expectedSeries.values()) expected += ser.n;
+        }
+        if (expectedSeries == null || expected <= 0) {
+            lastWarning = "El respaldo apartado " + pendingAside
+                    + " no verifica entero; se conserva sin tocar. "
+                    + "Salidas: descartarlo solo si el archivo "
+                    + "actual verifica, o sustituir conservando "
+                    + "los restos.";
+            addIntegrity(lastWarning);
+            return false;
+        }
         File sd = stationsDir();
         boolean hadCurrent = sd.exists();
         String displacedName = null;
@@ -1375,9 +2713,9 @@ public class Archive {
         // verificar sus series en disco.
         try {
             writeJournal("restaurando", pendingAside, displacedName,
-                    expected);
+                    expected, seriesDigest(expectedSeries));
         } catch (Exception e) {
-            integrity.add("No se pudo escribir el diario de "
+            addIntegrity("No se pudo escribir el diario de "
                     + "restauracion; no se ha movido nada");
             return false;
         }
@@ -1388,7 +2726,7 @@ public class Archive {
                 deleteTree(new File(dir, displacedName));
                 try { writeJournal("verificacion_fallida", pendingAside); }
                 catch (Exception ignored) {}
-                integrity.add("Restauracion del respaldo pendiente no "
+                addIntegrity("Restauracion del respaldo pendiente no "
                         + "iniciada: no se pudo apartar el archivo "
                         + "actual; ambas copias se conservan");
                 return false;
@@ -1398,20 +2736,54 @@ public class Archive {
         }
         boolean placed = asideStations.renameTo(sd);
         syncDir(dir);
-        Map<String, Integer> placedMap = placed
-                ? verifyTreeMap(sd) : null;
-        if (placed && expectedMap.equals(placedMap)) {
+        // v4.4: cotejar TODOS los valores, no solo el recuento
+        // por serie: una restauracion con valores cambiados no
+        // se da por verificada.
+        if (placed && treeMatches(sd, expectedSeries)) {
+            final String restoredName = pendingAside;
+            // Restos dentro del mismo apartado: se conservan como
+            // un pendiente mas, nunca se borran con el respaldo.
+            File restosInside = new File(aside, "restos");
+            if (restosInside.isDirectory()) {
+                String keepName = uniqueAsideName();
+                File keepRestos = new File(new File(dir, keepName),
+                        "restos");
+                keepRestos.getParentFile().mkdirs();
+                if (restosInside.renameTo(keepRestos)) {
+                    addPendingAside(keepName);
+                    addIntegrity("Restos conservados aparte y "
+                            + "pendientes de ofrecer: " + keepName);
+                }
+            }
             deleteTree(stagingDir());
             journalFile().delete();
             if (journalFile().exists()) {
-                integrity.add("Archivo anterior restaurado y verificado, "
-                        + "pero no se pudo borrar el diario; se "
-                        + "comprobara al arrancar");
+                lastWarning = "Archivo anterior restaurado y "
+                        + "verificado, pero no se pudo borrar el "
+                        + "diario; se comprobara al arrancar.";
+                addIntegrity(lastWarning);
             }
-            deleteTree(aside);
-            pendingAside = null;
+            if (!deleteTree(aside) || aside.exists()) {
+                lastWarning = "Archivo anterior restaurado y "
+                        + "verificado, pero el respaldo apartado no "
+                        + "se pudo eliminar entero; se conserva.";
+                addIntegrity(lastWarning);
+            }
+            removePendingAside(restoredName);
+            recoveryBlocked = journalFile().exists()
+                    || stagingDir().exists();
+            recoveryMessage = pendingAside != null
+                    ? "Queda otro respaldo/restos apartado "
+                            + "pendiente de restaurar o descartar: "
+                            + pendingAside
+                    : recoveryBlocked
+                            ? "Quedan restos de recuperacion "
+                                    + "conservados."
+                            : null;
             cache.clear();
-            integrity.add("Archivo anterior restaurado y verificado ("
+            loadProblems.clear();
+            bumpGeneration();
+            addIntegrity("Archivo anterior restaurado y verificado ("
                     + expected + " muestras)");
             pruneAsides();
             return true;
@@ -1434,19 +2806,122 @@ public class Archive {
         }
         cache.clear();
         boolean undoVerified = backAside && backCurrent
-                && expectedMap.equals(verifyTreeMap(asideStations));
+                && treeMatches(asideStations, expectedSeries);
         if (undoVerified) {
             try { writeJournal("verificacion_fallida", pendingAside); }
             catch (Exception ignored) {}
-            integrity.add("Restauracion del respaldo pendiente no "
+            addIntegrity("Restauracion del respaldo pendiente no "
                     + "verificada; ambas copias se conservan");
         } else {
-            integrity.add("Restauracion del respaldo pendiente "
+            addIntegrity("Restauracion del respaldo pendiente "
                     + "interrumpida por un fallo de almacenamiento; "
                     + "ambas copias se conservan y se comprobara al "
                     + "arrancar");
         }
         return false;
+    }
+
+    /** Igualdad completa de dos series: marcas y TODOS los valores. */
+    private static boolean seriesEqual(Series x, Series y) {
+        if (x == null || y == null || x.n != y.n) return false;
+        for (int i = 0; i < x.n; i++) {
+            if (x.tMin[i] != y.tMin[i] || x.a[i] != y.a[i]
+                    || x.b[i] != y.b[i] || x.hist[i] != y.hist[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Mapa estacion/serie -> serie decodificada de un arbol, o
+     *  null si algo no se puede leer o no verifica (v4.4: cotejar
+     *  valores, no solo contar muestras). */
+    private Map<String, Series> verifyTreeSeries(File stationsRoot) {
+        Map<String, Series> out = new HashMap<String, Series>();
+        if (stationsRoot == null) return null;
+        if (!stationsRoot.exists()) return out;
+        if (!stationsRoot.isDirectory()) return null;
+        File[] kids = stationsRoot.listFiles();
+        if (kids == null) return null;
+        for (File station : kids) {
+            if (!station.isDirectory()) return null;
+            if (!station.getName().matches("[a-z0-9_]{1,32}")) return null;
+            File[] series = station.listFiles();
+            if (series == null) return null;
+            for (File f : series) {
+                String name = f.getName();
+                if (!name.startsWith("serie_")
+                        || !name.endsWith(".bin")) continue;
+                try {
+                    int ser = Integer.parseInt(name.substring(
+                            6, name.length() - 4));
+                    if (ser < 0 || ser > SERIES_PRESSURE
+                            || !name.equals("serie_" + ser + ".bin")) {
+                        return null;
+                    }
+                    Decoded d = decode(readAll(f), ser);
+                    if (!d.headerOk || d.discardedBytes > 0) return null;
+                    out.put(station.getName() + "/" + ser, d.series);
+                } catch (Exception e) {
+                    return null;
+                }
+            }
+        }
+        return out;
+    }
+
+    /** True si el arbol en disco contiene exactamente las series
+     *  esperadas, con todos sus valores (v4.4). Las series vacias
+     *  esperadas no exigen fichero. */
+    private boolean treeMatches(File stationsRoot,
+                                Map<String, Series> expected) {
+        Map<String, Series> disk = verifyTreeSeries(stationsRoot);
+        if (disk == null) return false;
+        for (Map.Entry<String, Series> e : expected.entrySet()) {
+            if (e.getValue().n == 0) continue;
+            Series onDisk = disk.get(e.getKey());
+            if (!seriesEqual(e.getValue(), onDisk)) return false;
+        }
+        for (Map.Entry<String, Series> e : disk.entrySet()) {
+            if (e.getValue().n == 0) continue;
+            Series exp = expected.get(e.getKey());
+            if (exp == null || exp.n == 0) return false;
+        }
+        return true;
+    }
+
+    /** Huella SHA-256 canonica de un mapa de series (v4.4), para
+     *  cotejar todos los valores tras una interrupcion sin guardar
+     *  la copia entera en el diario. */
+    private static String seriesDigest(Map<String, Series> map) {
+        try {
+            java.security.MessageDigest md =
+                    java.security.MessageDigest.getInstance("SHA-256");
+            List<String> keys = new ArrayList<String>(map.keySet());
+            Collections.sort(keys);
+            for (String key : keys) {
+                Series ser = map.get(key);
+                if (ser.n == 0) continue;
+                md.update((key + "\n").getBytes("UTF-8"));
+                for (int i = 0; i < ser.n; i++) {
+                    md.update((ser.tMin[i] + "," + ser.a[i] + ","
+                            + ser.b[i] + "," + (ser.hist[i] ? 1 : 0)
+                            + "\n").getBytes("UTF-8"));
+                }
+            }
+            StringBuilder sb = new StringBuilder();
+            for (byte b : md.digest()) {
+                sb.append(String.format("%02x", b & 0xFF));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private String treeDigest(File stationsRoot) {
+        Map<String, Series> map = verifyTreeSeries(stationsRoot);
+        return map == null ? null : seriesDigest(map);
     }
 
     /**
@@ -1476,66 +2951,84 @@ public class Archive {
      * arbol ausente devuelve el mapa vacio.
      */
     private Map<String, Integer> verifyTreeMap(File stationsRoot) {
+        Map<String, Series> series = verifyTreeSeries(stationsRoot);
+        if (series == null) return null;
         Map<String, Integer> out = new HashMap<String, Integer>();
-        if (stationsRoot == null) return null;
-        if (!stationsRoot.exists()) return out;
-        if (!stationsRoot.isDirectory()) return null;
-        File[] kids = stationsRoot.listFiles();
-        if (kids == null) return null;
-        for (File station : kids) {
-            if (!station.isDirectory()) return null;
-            if (!station.getName().matches("[a-z0-9_]{1,32}")) return null;
-            File[] series = station.listFiles();
-            if (series == null) return null;
-            for (File f : series) {
-                String name = f.getName();
-                if (!name.startsWith("serie_")
-                        || !name.endsWith(".bin")) continue;
-                try {
-                    int ser = Integer.parseInt(name.substring(
-                            6, name.length() - 4));
-                    if (ser < 0 || ser > SERIES_PRESSURE
-                            || !name.equals("serie_" + ser + ".bin")) {
-                        return null;
-                    }
-                    Decoded d = decode(readAll(f), ser);
-                    if (!d.headerOk || d.discardedBytes > 0) return null;
-                    out.put(station.getName() + "/" + ser, d.series.n);
-                } catch (Exception e) {
-                    return null;
-                }
-            }
+        for (Map.Entry<String, Series> e : series.entrySet()) {
+            out.put(e.getKey(), e.getValue().n);
         }
         return out;
     }
 
-    /** Poda los respaldos previos: quedan los mas recientes. */
+    /**
+     * Poda los respaldos previos: quedan los mas recientes.
+     * v4.7: nunca se poda un respaldo pendiente de ofrecer, uno
+     * con restos de «Sustituir conservando», ni uno creado en esta
+     * sesion (reloj retrocedido: su nombre parece el mas antiguo y
+     * antes la poda lo borraba recien creado). Lo podado queda
+     * avisado en integridad y lastWarning, nunca en silencio.
+     */
     private void pruneAsides() {
         java.util.List<File> asides = new ArrayList<File>();
         File[] kids = dir.listFiles();
         if (kids != null) {
             for (File k : kids) {
                 if (k.isDirectory()
-                        && k.getName().startsWith("respaldo_previo_")) {
+                        && k.getName().startsWith("respaldo_previo_")
+                        && !pendingAsides.contains(k.getName())
+                        && !k.getName().equals(LAST_CREATED_ASIDE)
+                        && !new File(k, "restos").isDirectory()) {
                     asides.add(k);
                 }
             }
         }
+        // Podar por el instante del nombre, no por mtime
+        // (copiar/restaurar cambia mtime); mtime solo desempata.
         Collections.sort(asides, new java.util.Comparator<File>() {
             public int compare(File x, File y) {
-                int byTime = Long.compare(y.lastModified(),
+                int byTime = Long.compare(asideTime(y.getName()),
+                        asideTime(x.getName()));
+                if (byTime != 0) return byTime;
+                int byMtime = Long.compare(y.lastModified(),
                         x.lastModified());
-                return byTime != 0 ? byTime
+                return byMtime != 0 ? byMtime
                         : y.getName().compareTo(x.getName());
             }
         });
-        for (int i = MAX_ASIDES_KEPT; i < asides.size(); i++) {
-            // Nunca podar el respaldo pendiente de restaurar.
-            if (pendingAside != null
-                    && pendingAside.equals(asides.get(i).getName())) {
-                continue;
+        // El recien creado cuenta dentro de los que se quedan.
+        int keep = MAX_ASIDES_KEPT
+                - (LAST_CREATED_ASIDE != null
+                        && new File(dir, LAST_CREATED_ASIDE)
+                                .isDirectory() ? 1 : 0);
+        if (keep < 0) keep = 0;
+        for (int i = keep; i < asides.size(); i++) {
+            String name = asides.get(i).getName();
+            if (deleteTree(asides.get(i))
+                    && !asides.get(i).exists()) {
+                String msg = "Respaldo anterior antiguo podado "
+                        + "(quedan los " + MAX_ASIDES_KEPT
+                        + " mas recientes, mas los pendientes/"
+                        + "restos/recien creados): " + name;
+                addIntegrity(msg);
+                lastWarning = msg;
+            } else {
+                addIntegrity("No se pudo podar el respaldo "
+                        + "antiguo " + name + "; se conserva");
             }
-            deleteTree(asides.get(i));
+        }
+    }
+
+    static long asideTime(String name) {
+        try {
+            String rest = name.substring("respaldo_previo_".length());
+            int us = rest.indexOf('_');
+            long t = Long.parseLong(us >= 0 ? rest.substring(0, us)
+                    : rest);
+            long suffix = us >= 0
+                    ? Long.parseLong(rest.substring(us + 1)) : 0;
+            return t * 1000 + Math.min(999, suffix);
+        } catch (Exception e) {
+            return 0;
         }
     }
 
@@ -1554,6 +3047,12 @@ public class Archive {
     private void writeJournal(String phase, String asideName,
                               String displacedName, int samples)
             throws Exception {
+        writeJournal(phase, asideName, displacedName, samples, null);
+    }
+
+    private void writeJournal(String phase, String asideName,
+                              String displacedName, int samples,
+                              String digest) throws Exception {
         StringBuilder sb = new StringBuilder();
         sb.append("fase=").append(phase).append("\n");
         sb.append("respaldo=").append(asideName).append("\n");
@@ -1561,6 +3060,9 @@ public class Archive {
             sb.append("desplazado=").append(displacedName).append("\n");
         }
         if (samples >= 0) sb.append("muestras=").append(samples).append("\n");
+        if (digest != null && digest.length() > 0) {
+            sb.append("huella=").append(digest).append("\n");
+        }
         writeAtomic(journalFile(), sb.toString().getBytes("UTF-8"));
     }
 
@@ -1578,6 +3080,19 @@ public class Archive {
             }
         }
         return false;
+    }
+
+    /** Huella que dice el marcador COMPLETA, o "" si no se sabe. */
+    private String stagedDigest(File staging) {
+        try {
+            for (String line : new String(readAll(
+                    new File(staging, "COMPLETA")), "UTF-8").split("\n")) {
+                if (line.startsWith("huella=")) {
+                    return line.substring(7).trim();
+                }
+            }
+        } catch (Exception ignored) {}
+        return "";
     }
 
     /** Muestras que dice el marcador COMPLETA, o -1 si no se sabe. */
@@ -1611,8 +3126,8 @@ public class Archive {
                 if (!stationsHasData()) {
                     File newest = newestAside();
                     if (newest != null) {
-                        pendingAside = newest.getName();
-                        integrity.add("Archivo vacio con un respaldo "
+                        setPendingAside(newest.getName());
+                        addIntegrity("Archivo vacio con un respaldo "
                                 + "previo conservado (" + pendingAside
                                 + "); no se restaura solo, se ofrece");
                         // Conservar tambien lo preparado, si lo hubiera,
@@ -1624,16 +3139,52 @@ public class Archive {
                 // v4.3: si lo que hay no se puede ni leer, no se
                 // borra lo preparado ni se podan respaldos: podrian
                 // ser la unica copia utilizable.
+                if (staging.exists()) {
+                    // v4.6: copia preparada sin diario no se borra
+                    // ni queda varada: se ofrece descartarla
+                    // verificando el activo o sustituir
+                    // conservandola.
+                    recoveryBlocked = true;
+                    recoveryMessage = "Hay una copia preparada de "
+                            + "una sustitucion interrumpida sin "
+                            + "diario; se conserva sin tocar.";
+                    addIntegrity(recoveryMessage);
+                    return;
+                }
                 if (verifyTree(stationsDir()) >= 0) {
-                    if (staging.exists()) deleteTree(staging);
                     pruneAsides();
+                } else if (newestAside() != null
+                        && verifyTree(new File(newestAside(),
+                                "estaciones")) > 0) {
+                    // v4.7 (A4): activo no verificable con un
+                    // respaldo valido y sin diario: asignarlo
+                    // pendiente y ofrecer restaurarlo, no solo
+                    // bloquear sin salida restaurable.
+                    setPendingAside(newestAside().getName());
+                    recoveryBlocked = false;
+                    recoveryMessage = "Archivo actual no "
+                            + "verificable; el respaldo apartado "
+                            + pendingAside + " si verifica y se "
+                            + "ofrece restaurarlo.";
+                    addIntegrity(recoveryMessage);
+                } else if (newestAside() != null) {
+                    recoveryBlocked = true;
+                    recoveryMessage = "Archivo actual no "
+                            + "verificable y el respaldo apartado "
+                            + "tampoco verifica; se conserva todo "
+                            + "con salida explicita.";
+                    addIntegrity(recoveryMessage);
                 } else {
-                    integrity.add("Archivo actual no verificable; se "
-                            + "conservan copia preparada y respaldos");
+                    // Corrupto sin restos que preservar: Sustituir
+                    // sigue disponible y apartara el corrupto.
+                    addIntegrity("Archivo actual no verificable; "
+                            + "fusionar o sustituir sigue disponible "
+                            + "y el corrupto quedara apartado");
                 }
                 return;
             }
             String phase = "", asideName = "", displacedName = "";
+            String journalDigest = "";
             int journalSamples = -1;
             for (String line : new String(readAll(journal), "UTF-8")
                     .split("\n")) {
@@ -1650,14 +3201,22 @@ public class Archive {
                                 line.substring(9).trim());
                     } catch (Exception ignored) {}
                 }
+                if (line.startsWith("huella=")) {
+                    journalDigest = line.substring(7).trim();
+                }
             }
             if (!displacedName.matches(
                     "respaldo_previo_[0-9]+(_[0-9]+)?")) {
                 displacedName = "";
             }
             if (!asideName.matches("respaldo_previo_[0-9]+(_[0-9]+)?")) {
-                integrity.add("Diario de restauracion no reconocido; "
-                        + "se conserva todo sin tocar nada");
+                File newest = newestAside();
+                setPendingAside(newest != null ? newest.getName() : null);
+                recoveryBlocked = true;
+                recoveryMessage = "Diario de restauracion no "
+                        + "reconocido; se conserva todo sin tocar "
+                        + "nada y se ofrece salida explicita.";
+                addIntegrity(recoveryMessage);
                 return;
             }
             File aside = new File(dir, asideName);
@@ -1671,18 +3230,21 @@ public class Archive {
                 if (asideStations.isDirectory()
                         && journalSamples > 0
                         && asideVerify == journalSamples) {
-                    pendingAside = asideName;
-                    integrity.add("Restauracion interrumpida; el "
+                    setPendingAside(asideName);
+                    addIntegrity("Restauracion interrumpida; el "
                             + "respaldo verifica y se ofrece, ambas "
                             + "copias se conservan");
                     return;
                 }
                 if (!asideStations.exists() && journalSamples > 0
                         && currentVerify == journalSamples
+                        && (journalDigest.length() == 0
+                                || journalDigest.equals(
+                                        treeDigest(stationsDir())))
                         && currentHas) {
                     deleteTree(staging);
                     journal.delete();
-                    integrity.add("Restauracion ya aplicada y "
+                    addIntegrity("Restauracion ya aplicada y "
                             + "verificada; restos limpiados");
                     pruneAsides();
                     return;
@@ -1696,22 +3258,22 @@ public class Archive {
                     // Lo restaurado quedo en su sitio sin verificar
                     // y el archivo anterior esta desplazado: ofrecer
                     // ese, conservando tambien lo que hay en su sitio.
-                    pendingAside = displacedName;
+                    setPendingAside(displacedName);
                     try {
                         writeJournal("verificacion_fallida",
                                 displacedName);
                     } catch (Exception ignored) {}
-                    integrity.add("Restauracion interrumpida sin "
+                    addIntegrity("Restauracion interrumpida sin "
                             + "verificar; ambas copias se conservan y "
                             + "se ofrece el archivo anterior ("
                             + displacedName + ")");
                     return;
                 }
-                pendingAside = asideOk ? asideName
+                setPendingAside(asideOk ? asideName
                         : displacedStations != null
                                 && displacedStations.isDirectory()
-                                ? displacedName : null;
-                integrity.add("Restauracion interrumpida sin verificar; "
+                                ? displacedName : null);
+                addIntegrity("Restauracion interrumpida sin verificar; "
                         + "ambas copias se conservan"
                         + (pendingAside != null
                                 ? " y se ofrece restaurar el archivo "
@@ -1725,7 +3287,7 @@ public class Archive {
                     // que hay en su sitio verifica: manda el original.
                     deleteTree(staging);
                     journal.delete();
-                    integrity.add("Restauracion interrumpida antes de "
+                    addIntegrity("Restauracion interrumpida antes de "
                             + "sustituir; archivo original verificado "
                             + "en su sitio (" + currentVerify
                             + " muestras)");
@@ -1736,8 +3298,8 @@ public class Archive {
                 // entre apartarlo y actualizar el diario) o no
                 // verificar: no afirmar nada, conservar ambas copias
                 // y ofrecer el respaldo.
-                pendingAside = asideOk ? asideName : null;
-                integrity.add("Restauracion interrumpida sin verificar; "
+                setPendingAside(asideOk ? asideName : null);
+                addIntegrity("Restauracion interrumpida sin verificar; "
                         + "ambas copias se conservan"
                         + (asideOk ? " y se ofrece restaurar el "
                                 + "archivo anterior (" + asideName + ")"
@@ -1748,13 +3310,13 @@ public class Archive {
                 if (currentHas && currentVerify > 0) {
                     deleteTree(staging);
                     journal.delete();
-                    integrity.add("Restauracion ya aplicada y "
+                    addIntegrity("Restauracion ya aplicada y "
                             + "verificada; restos limpiados");
                     pruneAsides();
                     return;
                 }
-                pendingAside = asideOk ? asideName : null;
-                integrity.add("Restauracion marcada hecha pero lo que "
+                setPendingAside(asideOk ? asideName : null);
+                addIntegrity("Restauracion marcada hecha pero lo que "
                         + "hay no verifica; se conserva todo"
                         + (asideOk ? " y se ofrece el respaldo" : ""));
                 return;
@@ -1762,8 +3324,8 @@ public class Archive {
             if ("verificacion_fallida".equals(phase)) {
                 // Nunca se limpia sola: el respaldo se ofrece y ambas
                 // copias quedan hasta que una verifique en su sitio.
-                pendingAside = asideOk ? asideName : null;
-                integrity.add("Sustitucion anterior no verificada; "
+                setPendingAside(asideOk ? asideName : null);
+                addIntegrity("Sustitucion anterior no verificada; "
                         + "ambas copias se conservan"
                         + (asideOk ? " y se ofrece restaurar el "
                                 + "archivo anterior (" + asideName + ")"
@@ -1771,18 +3333,25 @@ public class Archive {
                 return;
             }
             if (!"apartado".equals(phase)) {
-                integrity.add("Diario de restauracion con fase no "
-                        + "reconocida; se conserva todo sin tocar nada");
+                recoveryBlocked = true;
+                recoveryMessage = "Diario de restauracion con fase "
+                        + "no reconocida; se conserva todo con "
+                        + "salida explicita.";
+                addIntegrity(recoveryMessage);
                 return;
             }
             // Fase apartado: el original ya estaba apartado.
             int expected = stagedExpectedSamples(staging);
+            String expectedDigest = stagedDigest(staging);
             if (currentHas && expected > 0
-                    && currentVerify == expected) {
+                    && currentVerify == expected
+                    && (expectedDigest.length() == 0
+                            || expectedDigest.equals(
+                                    treeDigest(stationsDir())))) {
                 // La copia ya estaba en su sitio y verifica entera.
                 deleteTree(staging);
                 journal.delete();
-                integrity.add("Restauracion interrumpida ya aplicada "
+                addIntegrity("Restauracion interrumpida ya aplicada "
                         + "y verificada; restos limpiados");
                 pruneAsides();
                 return;
@@ -1790,16 +3359,22 @@ public class Archive {
             File stagedStations = new File(staging, "estaciones");
             boolean stagingComplete = expected > 0
                     && stagedStations.isDirectory()
-                    && verifyTree(stagedStations) == expected;
+                    && verifyTree(stagedStations) == expected
+                    && (expectedDigest.length() == 0
+                            || expectedDigest.equals(
+                                    treeDigest(stagedStations)));
             if (!currentHas && stagingComplete
                     && verifyTree(stationsDir()) >= 0) {
                 deleteTree(stationsDir());
                 if (stagedStations.renameTo(stationsDir())
-                        && verifyTree(stationsDir()) == expected) {
+                        && verifyTree(stationsDir()) == expected
+                        && (expectedDigest.length() == 0
+                                || expectedDigest.equals(
+                                        treeDigest(stationsDir())))) {
                     deleteTree(staging);
                     journal.delete();
                     syncDir(dir);
-                    integrity.add("Restauracion interrumpida completada "
+                    addIntegrity("Restauracion interrumpida completada "
                             + "al arrancar y verificada");
                     pruneAsides();
                     return;
@@ -1812,23 +3387,53 @@ public class Archive {
                 syncDir(dir);
             }
             if (asideOk) {
-                pendingAside = asideName;
+                setPendingAside(asideName);
                 if (!stationsHasData() && restorePendingBackup()) {
-                    integrity.add("Restauracion interrumpida: archivo "
+                    addIntegrity("Restauracion interrumpida: archivo "
                             + "anterior recuperado y verificado de "
                             + asideName);
                     return;
                 }
-                integrity.add("Restauracion no verificada; el archivo "
+                addIntegrity("Restauracion no verificada; el archivo "
                         + "anterior se conserva en " + asideName
                         + " y se ofrece restaurarlo");
                 return;
             }
-            integrity.add("Restauracion interrumpida sin respaldo "
-                    + "utilizable; diario y copia preparada conservados");
+            recoveryBlocked = true;
+            recoveryMessage = "Restauracion interrumpida sin "
+                    + "respaldo utilizable; diario y copia preparada "
+                    + "conservados con salida explicita.";
+            addIntegrity(recoveryMessage);
         } catch (Exception e) {
-            integrity.add("No se pudo comprobar una restauracion "
-                    + "interrumpida: " + e.getMessage());
+            recoveryBlocked = journalFile().exists()
+                    || stagingDir().exists()
+                    || pendingAside != null;
+            recoveryMessage = "No se pudo comprobar una "
+                    + "restauracion interrumpida: " + e.getMessage()
+                    + "; se conserva todo.";
+            addIntegrity(recoveryMessage);
+        } finally {
+            // v4.7: restos apartados de «Sustituir conservando»
+            // siempre en la cola de ofrecibles, tambien tras
+            // reiniciar; nunca huerfanos ni podables.
+            scanRestosAsides();
+            // Ningun caso ambiguo queda sin salida: si el diario
+            // sigue ahi y no hay respaldo ofrecible, bloqueado con
+            // mensaje (descartar verificando o sustituir
+            // conservando restos).
+            if (journalFile().exists() && pendingAside == null) {
+                recoveryBlocked = true;
+                if (recoveryMessage == null) {
+                    recoveryMessage = "Sustitucion anterior sin "
+                            + "verificar conservada; se ofrece "
+                            + "descartarla o sustituir conservando "
+                            + "los restos.";
+                }
+            }
+            if (pendingAside != null && recoveryMessage == null) {
+                recoveryMessage = "Archivo anterior apartado "
+                        + "pendiente de restaurar o descartar.";
+            }
         }
     }
 
@@ -1840,8 +3445,9 @@ public class Archive {
                 if (k.isDirectory()
                         && k.getName().startsWith("respaldo_previo_")
                         && new File(k, "estaciones").isDirectory()
-                        && (newest == null || k.getName()
-                                .compareTo(newest.getName()) > 0)) {
+                        && (newest == null
+                                || asideTime(k.getName())
+                                        > asideTime(newest.getName()))) {
                     newest = k;
                 }
             }
@@ -1859,13 +3465,31 @@ public class Archive {
 
     // ---------------- Tamanos ----------------
 
-    public synchronized long totalBytes() {
+    public long totalBytes() {
+        GLOBAL_LOCK.lock();
+        try {
+            return totalBytesLocked();
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private long totalBytesLocked() {
         long total = 0;
         for (String st : stations()) total += totalBytes(st);
         return total;
     }
 
-    public synchronized long totalBytes(String station) {
+    public long totalBytes(String station) {
+        GLOBAL_LOCK.lock();
+        try {
+            return totalBytesLocked(station);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private long totalBytesLocked(String station) {
         long total = 0;
         for (int s = 0; s <= SERIES_PRESSURE; s++) {
             File f = fileFor(station, s);
@@ -1875,7 +3499,16 @@ public class Archive {
     }
 
     /** ¿Hay alguna muestra en disco? Sin decodificar (v4.3). */
-    public synchronized boolean hasSamples() {
+    public boolean hasSamples() {
+        GLOBAL_LOCK.lock();
+        try {
+            return hasSamplesLocked();
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private boolean hasSamplesLocked() {
         File sd = stationsDir();
         File[] kids = sd.listFiles();
         if (kids == null) return false;
@@ -1891,13 +3524,31 @@ public class Archive {
         return false;
     }
 
-    public synchronized int totalSamples() {
+    public int totalSamples() {
+        GLOBAL_LOCK.lock();
+        try {
+            return totalSamplesLocked();
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private int totalSamplesLocked() {
         int total = 0;
         for (String st : stations()) total += totalSamples(st);
         return total;
     }
 
-    public synchronized int totalSamples(String station) {
+    public int totalSamples(String station) {
+        GLOBAL_LOCK.lock();
+        try {
+            return totalSamplesLocked(station);
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private int totalSamplesLocked(String station) {
         int total = 0;
         for (int s = 0; s <= SERIES_PRESSURE; s++) total += load(station, s).n;
         return total;
@@ -1937,6 +3588,30 @@ public class Archive {
     // ---- Codificacion ----
 
     static byte[] encode(int series, Series s) {
+        // v4.6: validar TODO antes de producir un solo byte, con los
+        // mismos criterios que decode: nunca escribir algo que al
+        // releer se truncaria en silencio o que readBackup rechazaria.
+        for (int i = 0; i < s.n; i++) {
+            if (!plausible(series, s.a[i], s.b[i])) {
+                throw new IllegalStateException(
+                        "valor imposible en la serie " + series);
+            }
+            if (i == 0 && (s.tMin[0] < Integer.MIN_VALUE
+                    || s.tMin[0] > Integer.MAX_VALUE)) {
+                throw new IllegalStateException(
+                        "primera marca fuera de rango en la serie "
+                                + series);
+            }
+            if (i > 0) {
+                long delta = s.tMin[i] - s.tMin[i - 1];
+                if (delta <= 0 || delta > MAX_DELTA_MIN) {
+                    throw new IllegalStateException(
+                            "hueco entre muestras no representable ("
+                                    + delta + " min) en la serie "
+                                    + series);
+                }
+            }
+        }
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         out.write('B'); out.write('A'); out.write('R'); out.write('2');
         out.write(FORMAT_V2); out.write(series);
@@ -2039,7 +3714,9 @@ public class Archive {
                     long nt = t + deltaMin;
                     int na = a + da;
                     int nb = b + db;
-                    if (deltaMin <= 0 || deltaMin > 60L * 24 * 366 * 10
+                    if (deltaMin <= 0 || deltaMin > MAX_DELTA_MIN
+                            || nt < Integer.MIN_VALUE
+                            || nt > (long) Integer.MAX_VALUE + MAX_DELTA_MIN
                             || !plausible(series, na, nb)) {
                         d.discardedBytes = data.length - save;
                         d.problem = "registro " + s.n + " con valores imposibles";
@@ -2170,7 +3847,11 @@ public class Archive {
     static void writeAtomic(File f, byte[] data) throws Exception {
         File parent = f.getParentFile();
         if (parent != null && !parent.exists()) parent.mkdirs();
-        File tmp = new File(parent, f.getName() + ".tmp");
+        // v4.6: temporal unico: nunca pisar un temporal anterior
+        // que pueda ser la unica copia de una escritura interrumpida.
+        File tmp = new File(parent, f.getName() + ".tmp-"
+                + System.currentTimeMillis() + "-"
+                + TMP_COUNTER.incrementAndGet());
         FileOutputStream out = new FileOutputStream(tmp);
         try {
             out.write(data);

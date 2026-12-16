@@ -117,6 +117,47 @@ public class MainActivity extends Activity implements BleManager.Listener {
     private String lastStatsRaw = "";
     private TextView archiveInfo;
     private Archive archive;
+    // v4.6: un solo Archive por proceso (exclusion entre
+    // instancias) y Activity destruida sin posts tardios.
+    private static Archive processArchive;
+    private boolean archiveReady = false;
+    private volatile boolean destroyed = false;
+    private final List<AlertDialog> openDialogs =
+            new ArrayList<AlertDialog>();
+    // Cache de la serie de prevision (v4.6): nada O(archivo) por
+    // trama BLE en el hilo principal.
+    private ForecastModel.SeriesData forecastCache;
+    private String forecastCacheKey = "";
+    private long forecastCacheGen = -1;
+    // Cache spark presion 24 h (L3): solo ventana, por generacion.
+    private long[] sparkT;
+    private float[] sparkV;
+    private int sparkN = 0;
+    private String sparkKey = "";
+    private boolean refreshLiveQueued = false;
+    private boolean refreshDiagQueued = false;
+    private boolean scanRefreshQueued = false;
+    private String scanSignature = "";
+    private AlertDialog foreignStationDialog;
+    private boolean zerosDialogOpen = false;
+    private String pendingForeignAddr;
+    private String pendingForeignName;
+    private long pendingManualSinceMs = 0;
+    private boolean queueCountsForDaily = false;
+    private boolean queueDeviceInfoSeen = false;
+    private final java.util.Set<Integer> queueExpectedChannels =
+            new java.util.HashSet<Integer>();
+    private boolean historyWriteProven = false;
+    // v4.7 (B1): reintentos sin escritura probada / esperas de
+    // cola acotados; antes cola eterna sin aviso.
+    private int unprovenRetries = 0;
+    private int queueWaits = 0;
+    // v4.7 (B5): muestras fusionadas en esta conexion, para
+    // revalidarlas si SETTINGS tardia revela reloj perdido.
+    private final java.util.List<long[]> mergedThisConnection =
+            new ArrayList<long[]>(); // serie,tMin,a,b
+    private long historyWriteAtMs = 0;
+    private boolean replacePreservingRecovery = false;
     // Visor: parametro 0 temperatura, 1 humedad, 2 presion
     private int viewerParam = 0;
     private final boolean[] viewerChannels = new boolean[12];
@@ -164,10 +205,20 @@ public class MainActivity extends Activity implements BleManager.Listener {
     // v4.3: exportar/importar/vincular fuera del hilo principal,
     // con progreso y cancelacion en la exportacion.
     private boolean archiveWorkActive = false;
-    private final java.util.concurrent.atomic.AtomicBoolean
+    // v4.7 (M3): registro global de proceso: recrear la Activity
+    // no duplica el trabajo de archivo ni pierde la cancelacion.
+    private static final java.util.concurrent.atomic.AtomicBoolean
+            PROCESS_ARCHIVE_WORK =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final java.util.concurrent.atomic.AtomicBoolean
             archiveWorkCancelled =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private AlertDialog archiveWorkDialog;
+    // v4.4: flujo de exportacion en curso, para que Cancelar lo
+    // cierre y desbloquee una escritura atascada en el proveedor
+    // de archivos (antes Cancelar solo ponia una bandera que una
+    // escritura bloqueada nunca llegaba a comprobar).
+    private volatile java.io.OutputStream archiveWorkStream;
     private ProgressBar archiveWorkProgress;
     private TextView archiveWorkText;
     private TextView diagView;
@@ -277,6 +328,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
     private int historyAttempt = 1;
     private boolean historyRetrying = false;
     private long historyRequestAtMs = 0;
+    private long queueReferenceMs = 0; // ancla temporal de la cola
     private long historyLastFrameAtMs = 0;
     private final List<String> queueIncomplete = new ArrayList<String>();
     // v4.3: recibido pero no guardado (fallo de almacenamiento).
@@ -331,6 +383,9 @@ public class MainActivity extends Activity implements BleManager.Listener {
     // navegación Anterior/Siguiente punto a punto, con la ventana
     // de 48 muestras desplazándose al salir de ella.
     private int editorSeries = 0;
+    // v4.7 (M4): estacion capturada al abrir el editor; si el
+    // visor cambia detras, titulo y edicion siguen en la misma.
+    private String editorStation = Archive.UNKNOWN_STATION;
     private long editorSelectedTMin = Long.MIN_VALUE;
     private int editorWindowFrom = -1; // -1: ultimas muestras
     // v3.7: la serie se elige en un desplegable de una sola fila
@@ -360,10 +415,9 @@ public class MainActivity extends Activity implements BleManager.Listener {
     private boolean editorEdited = false; // refrescar gráfica al cerrar
 
     @Override
-    protected void onCreate(Bundle saved) {
+    protected void onCreate(final Bundle saved) {
         super.onCreate(saved);
         ble = new BleManager(this, this);
-        archive = new Archive(getFilesDir());
         viewerChannels[0] = true;
         loadStationNames();
         loadSensorPrefs();
@@ -375,34 +429,86 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 "ultima_descarga_historico", null);
         lastDownloadDetail = prefsMode.getString(
                 "ultima_descarga_detalle", null);
-        // v3.1: limpiar la pausa de histórico de la v3.0, ya sin efecto.
         prefsMode.edit().remove("historico_pausado_hasta").apply();
         ble.setMaxReconnectAttempts(batteryMode == MODE_ALWAYS ? -1 : 2);
-        // Archivo separado por estacion: lo guardado por v<=2.2 se
-        // migra a la estacion conocida (si la hay) o a sin_identificar.
         SharedPreferences prefs0 = getSharedPreferences(PREFS, MODE_PRIVATE);
         String knownHash = prefs0.getString(KEY_ADDR_HASH, null);
         if (knownHash != null) {
             viewerStation = Archive.stationKeyFromHash(knownHash);
-            archive.setCurrentStation(viewerStation);
         }
-        // v3.15: si al actualizar ya consta descarga de hoy en el
-        // resumen/diagnostico, no hacer otra automatica innecesaria.
-        migrateDailyHistoryAttempt(archive.currentStation());
-        buildUi();
-        restoreUiState(saved);
-        archive.migrateLegacy(viewerStation);
-        for (String line : archive.verifyAll()) onLog("Archivo: " + line);
-        migrateV1Csv();
-        refreshViewer();
-        refreshLive();
-        refreshLastDownload();
-        refreshHistoryChips();
-        setHistoryStatus(readyHistoryText(), false);
-        refreshEditor(true);
-        refreshDiag();
-        offerPendingRestore();
-        ensurePermissions();
+        if (processArchive != null) {
+            // Recreacion: archivo ya recuperado en este proceso.
+            archive = processArchive;
+            archive.setCurrentStation(viewerStation);
+            migrateDailyHistoryAttempt(archive.currentStation());
+            archiveReady = true;
+            buildUi();
+            restoreUiState(saved);
+            refreshViewer();
+            refreshLive();
+            refreshLastDownload();
+            refreshHistoryChips();
+            setHistoryStatus(readyHistoryText(), false);
+            refreshEditor(true);
+            refreshDiag();
+            offerPendingRestore();
+            ensurePermissions();
+            return;
+        }
+        // v4.7 (M7): arranque en frio fuera del hilo principal.
+        // Recuperar/migrar/verificar un archivo grande en onCreate
+        // (y bajo el monitor de la clase) podia dar ANR. Pantalla
+        // de espera breve y trabajo en segundo plano; la UI y los
+        // permisos llegan cuando el archivo esta listo.
+        TextView loading = new TextView(this);
+        loading.setText("Cargando el archivo…");
+        loading.setTextSize(18);
+        loading.setTextColor(INK);
+        loading.setBackgroundColor(BG);
+        loading.setGravity(Gravity.CENTER);
+        setContentView(loading);
+        final String stationAtStart = viewerStation;
+        new Thread(new Runnable() {
+            public void run() {
+                Archive created;
+                synchronized (MainActivity.class) {
+                    if (processArchive == null) {
+                        processArchive = new Archive(
+                                getApplicationContext()
+                                        .getFilesDir());
+                    }
+                    created = processArchive;
+                }
+                created.setCurrentStation(stationAtStart);
+                archive = created;
+                migrateDailyHistoryAttempt(
+                        created.currentStation());
+                created.migrateLegacy(stationAtStart);
+                final java.util.List<String> integrity =
+                        created.verifyAll();
+                migrateV1Csv();
+                handler.post(new Runnable() {
+                    public void run() {
+                        if (destroyed) return;
+                        archiveReady = true;
+                        buildUi();
+                        restoreUiState(saved);
+                        for (String line : integrity) {
+                            onLog("Archivo: " + line);
+                        }
+                        refreshViewer();
+                        refreshLive();
+                        refreshLastDownload();
+                        refreshHistoryChips();
+                        setHistoryStatus(readyHistoryText(), false);
+                        refreshEditor(true);
+                        refreshDiag();
+                        offerPendingRestore();
+                        ensurePermissions();
+                    }
+                });
+            }
+        }, "cargar-archivo").start();
     }
 
     // ---------------- UI ----------------
@@ -807,7 +913,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
      * rango y zoom.
      *
      * v3.13: el grafico manda, sin titulo ni bloque robando
-     * altura. v3.14: a el usuario le gustaba el texto en apaisado,
+     * altura. v3.14: al usuario le gustaba el texto en apaisado,
      * asi que rango y estadisticas vuelven por defecto, en
      * letra pequena superpuesta abajo a la izquierda sobre el
      * grafico; «Ocultar»/«Datos» lo esconde o lo muestra.
@@ -983,6 +1089,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
         // la app seguía abierta al cambiar el día.
         if (tab == 0) {
             refreshBatteryBanner();
+            refreshLive(); // reajusta previsión al volver (M6)
         } else if (tab == 1 && chart != null) {
             refreshViewer();
             refreshLastDownload();
@@ -1003,11 +1110,13 @@ public class MainActivity extends Activity implements BleManager.Listener {
 
     /** Aviso visible breve; nada importante solo en diagnóstico. */
     private void toast(String msg) {
+        if (destroyed || isFinishing()) return;
         Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
     }
 
     /** Aviso visible que hay que leer y confirmar. */
     private void showMessage(String title, String msg) {
+        if (destroyed || isFinishing()) return;
         new AlertDialog.Builder(this)
                 .setTitle(title)
                 .setMessage(msg)
@@ -1145,8 +1254,18 @@ public class MainActivity extends Activity implements BleManager.Listener {
         scanButton = headerButton("Buscar", false, new View.OnClickListener() {
             public void onClick(View v) {
                 if (ble.isScanning()) ble.stopScan();
-                else if (!ble.isEnabled()) {
-                    toast("Activa el Bluetooth primero.");
+                else if (!permissionsReady) {
+                    // v4.6: Buscar re-pide permisos parciales/denegados.
+                    ensurePermissions();
+                } else if (!ble.isEnabled()) {
+                    externalActivity = true;
+                    try {
+                        startActivity(new Intent(BluetoothAdapter
+                                .ACTION_REQUEST_ENABLE));
+                    } catch (Exception e) {
+                        externalActivity = false;
+                        toast("Activa el Bluetooth primero.");
+                    }
                 } else {
                     userDisconnected = false;
                     setDevicesVisible(true);
@@ -1219,13 +1338,13 @@ public class MainActivity extends Activity implements BleManager.Listener {
         // v3.20: ancho acotado a la tarjeta; sin esto el TextView
         // era WRAP_CONTENT, el auto-ajuste no tenia limite contra
         // el que encoger y la linea desbordaba centrada por ambos
-        // lados («esconectado ... 40 datc» en el movil de el usuario).
+        // lados («esconectado ... 40 datc» en el móvil del usuario).
         batteryBannerText.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
         // v3.21: margen claro a ambos lados (12 dp propios, ademas
         // de los 18 dp de la tarjeta) para que la linea no quede
-        // pegada a los bordes en el movil de el usuario.
+        // pegada a los bordes en el móvil del usuario.
         batteryBannerText.setPadding(dp(12), 0, dp(12), 0);
         batteryBannerText.setAutoSizeTextTypeUniformWithConfiguration(
                 9, 15, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
@@ -1573,7 +1692,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
         buildEditorEntry(hist);
 
         // ---------- Pestana Ajustes ----------
-        String versionName = "4.3";
+        String versionName = "4.6";
         try {
             versionName = getPackageManager().getPackageInfo(
                     getPackageName(), 0).versionName;
@@ -1826,6 +1945,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
      * creyendo que había una actividad externa abierta.
      */
     private void launchFilePicker(Intent intent, int request) {
+        if (archiveWorkBusy()) return;
         externalActivity = true;
         try {
             startActivityForResult(intent, request);
@@ -1878,6 +1998,11 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 .setPositiveButton("Guardar", new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int w) {
                         String n = input.getText().toString().trim();
+                        if (n.length() > 40) {
+                            n = n.substring(0, 40).trim();
+                            toast("Nombre recortado a 40 caracteres.");
+                        }
+                        int extBefore = exteriorChannel();
                         SharedPreferences.Editor ed =
                                 getSharedPreferences(PREFS, MODE_PRIVATE).edit();
                         if (n.length() == 0) {
@@ -1887,9 +2012,15 @@ public class MainActivity extends Activity implements BleManager.Listener {
                             sensorNames.put(ch, n);
                             ed.putString("sensor_" + ch, n);
                         }
-                        ed.apply();
+                        ed.commit();
+                        if (exteriorChannel() != extBefore) {
+                            invalidateForecastLearning(
+                                    "canal Exterior cambiado");
+                        }
                         refreshLive();
                         refreshViewer();
+                        refreshHistoryChips();
+                        refreshEditor(true);
                         refreshBatteryBanner();
                     }
                 })
@@ -1929,12 +2060,21 @@ public class MainActivity extends Activity implements BleManager.Listener {
                         int h = HistoryUi.parseAltitude(t);
                         if (h == HistoryUi.ALTITUDE_INVALID) {
                             input.setError("Altitud no válida: escribe "
-                                    + "un número entre -500 y 9000 m, "
+                                    + "un número entre -500 y 6000 m, "
                                     + "o déjalo vacío para quitarla.");
                             input.requestFocus();
                             onLog("Altitud no válida: " + t);
                             return;
                         }
+                        double parsed = HistoryUi.parseDecimal(t);
+                        if (h != HistoryUi.ALTITUDE_NONE
+                                && !Double.isNaN(parsed)
+                                && Math.abs(parsed - h) > 0.001) {
+                            toast("Altitud redondeada a " + h + " m.");
+                            onLog("Altitud redondeada de " + t
+                                    + " a " + h + " m");
+                        }
+                        boolean altChanged = altitudeApp != h;
                         altitudeApp = h;
                         SharedPreferences.Editor ed =
                                 getSharedPreferences(PREFS, MODE_PRIVATE).edit();
@@ -1943,7 +2083,11 @@ public class MainActivity extends Activity implements BleManager.Listener {
                         } else {
                             ed.putInt("altitud_app", h);
                         }
-                        ed.apply();
+                        ed.commit();
+                        if (altChanged) {
+                            invalidateForecastLearning(
+                                    "altitud cambiada");
+                        }
                         refreshAltitudeButton();
                         refreshLive();
                         refreshViewer();
@@ -1974,6 +2118,8 @@ public class MainActivity extends Activity implements BleManager.Listener {
         if (sensorNames.containsKey(ch)) return true;
         if (state.sensorRegistered(ch)) return true;
         if (state.slots[ch].hasData()) return true;
+        // v4.6: UI no bloquea esperando el cerrojo Archive.
+        if (archiveWorkActive) return false;
         return archive != null
                 && archive.view(archive.currentStation(), ch).n > 0;
     }
@@ -2183,9 +2329,11 @@ public class MainActivity extends Activity implements BleManager.Listener {
 
     /** Detalle exportable de la ultima descarga (v3.11). */
     private void recordDownloadDetail(String detail) {
-        lastDownloadDetail = detail;
+        // M5: detalle acotado tambien en preferencias.
+        lastDownloadDetail = HistoryUi.capText(detail, 20000);
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                .putString("ultima_descarga_detalle", detail).apply();
+                .putString("ultima_descarga_detalle",
+                        lastDownloadDetail).apply();
         refreshDiag();
     }
 
@@ -2295,11 +2443,46 @@ public class MainActivity extends Activity implements BleManager.Listener {
 
     private void pendingManualTimedOut() {
         if (!pendingManualHistory) return;
-        if (ble.isConnected() || queueActive || historyActive
-                || batteryFixActive || deferHistoryForClock) {
-            // Ya conecto: esta esperando hora/datos o una decision
-            // de cambio de pilas, no es que no aparezca.
+        // v4.6: si ya puede arrancar, arranca; no se queda colgada
+        // tras el ajuste diario ni reposteando para siempre.
+        if (ble.isConnected() && !queueActive && !historyActive
+                && !batteryFixActive && !deferHistoryForClock
+                && !batteryFixDeferHistory
+                && pendingForeignAddr == null) {
+            startPendingManualHistory();
+            return;
+        }
+        if (pendingForeignAddr != null) {
+            // B2: ni arrancar ni desconectar la conocida por un
+            // timeout mientras se decide la ajena; esperar acotado.
+            if (System.currentTimeMillis() - pendingManualSinceMs
+                    < 5 * 60000L) {
+                handler.postDelayed(pendingManualTimeout, 15000);
+            } else {
+                clearPendingManualHistory();
+                setHistoryStatus("Descarga forzada cancelada: "
+                        + "sigue sin decidirse la estación ajena.",
+                        true);
+            }
+            return;
+        }
+        long waited = System.currentTimeMillis()
+                - pendingManualSinceMs;
+        if ((ble.isConnected() || queueActive || historyActive
+                || batteryFixActive || deferHistoryForClock)
+                && waited < 5 * 60000L) {
             handler.postDelayed(pendingManualTimeout, 15000);
+            return;
+        }
+        if (ble.isConnected() && waited >= 5 * 60000L) {
+            clearPendingManualHistory();
+            setHistoryStatus("La descarga forzada no pudo empezar "
+                    + "tras 5 minutos esperando la hora/los datos; "
+                    + "no se da por hecha. Vuelve a pulsar el botón.",
+                    true);
+            onLog("Histórico forzado: espera agotada conectado");
+            refreshButtons();
+            refreshBatteryBanner();
             return;
         }
         clearPendingManualHistory();
@@ -2356,8 +2539,15 @@ public class MainActivity extends Activity implements BleManager.Listener {
      */
     private void openEditor() {
         if (editorOpen) return;
+        if (queueActive || historyActive || archiveWorkActive) {
+            toast("Espera a que termine la descarga/trabajo de "
+                    + "archivo para editar; así no resucitan puntos "
+                    + "borrados.");
+            return;
+        }
         editorOpen = true;
         editorEdited = false;
+        editorStation = viewerStation;
         editorOverlay = new LinearLayout(this);
         editorOverlay.setOrientation(LinearLayout.VERTICAL);
         editorOverlay.setBackgroundColor(BG);
@@ -2379,7 +2569,8 @@ public class MainActivity extends Activity implements BleManager.Listener {
 
         LinearLayout bar = row();
         bar.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = text("Editor de puntos", 22, true);
+        TextView title = text("Editor de puntos · "
+                + stationLabel(editorStation), 20, true);
         title.setTextColor(IconView.CORNFLOWER);
         LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
@@ -2397,7 +2588,16 @@ public class MainActivity extends Activity implements BleManager.Listener {
         // es la lista de muestras, que se estira o encoge con el
         // alto disponible. Así el editor cabe sin bajar
         // arrastrando todo.
-        buildEditorCard(editorOverlay);
+        // v4.6: scroll de pagina en horizontal/fuente grande;
+        // la lista conserva su propio scroll dentro.
+        ScrollView editorPageScroll = new ScrollView(this);
+        LinearLayout editorPage = new LinearLayout(this);
+        editorPage.setOrientation(LinearLayout.VERTICAL);
+        buildEditorCard(editorPage);
+        editorPageScroll.addView(editorPage);
+        editorOverlay.addView(editorPageScroll,
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         ViewGroup decor = (ViewGroup) getWindow().getDecorView();
         decor.addView(editorOverlay,
@@ -2627,7 +2827,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
         if (series < state.slots.length
                 && state.slots[series].hasData()) return true;
         return archive != null
-                && archive.view(viewerStation, series).n > 0;
+                && archive.view(editorStation, series).n > 0;
     }
 
     /**
@@ -2770,7 +2970,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
      */
     private void editorMove(int delta) {
         if (archive == null) return;
-        Archive.Series s = archive.view(viewerStation, editorSeries);
+        Archive.Series s = archive.view(editorStation, editorSeries);
         int idx = editorSelectedIndex(s);
         int next = HistoryUi.editorNeighborIndex(idx, s.n, delta);
         if (next < 0 || next == idx) return;
@@ -2815,7 +3015,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
                     editorSeriesHasSensor(editorSeries)));
             styleChip(editorSeriesButton, true, 0);
         }
-        Archive.Series s = archive.view(viewerStation, editorSeries);
+        Archive.Series s = archive.view(editorStation, editorSeries);
         if (editorSelectedIndex(s) < 0) {
             editorSelectedTMin = s.n > 0 ? s.tMin[s.n - 1]
                     : Long.MIN_VALUE;
@@ -2899,10 +3099,13 @@ public class MainActivity extends Activity implements BleManager.Listener {
             }
             return;
         }
-        editorSelectedView.setText("Punto elegido: "
+        editorSelectedView.setText("Estación: "
+                + stationLabel(editorStation)
+                + "\nPunto elegido: "
                 + editorSeriesName(editorSeries) + " · "
                 + editorWhen(s.tMin[idx]) + "\nValor actual: "
-                + editorValueText(editorSeries, s.a[idx], s.b[idx]));
+                + editorValueText(editorSeries, s.a[idx], s.b[idx])
+                + "\nVacío = hueco (se conserva al corregir el otro)");
         if (fillInputs) {
             editorDateInput.setText(editorWhen(s.tMin[idx]));
             if (pressure) {
@@ -2932,7 +3135,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
                     + "13/12/2026 18:00.", true);
             return;
         }
-        Archive.Series s = archive.view(viewerStation, editorSeries);
+        Archive.Series s = archive.view(editorStation, editorSeries);
         for (int i = 0; i < s.n; i++) {
             if (s.tMin[i] == tMin) {
                 editorSelectedTMin = tMin;
@@ -2975,40 +3178,53 @@ public class MainActivity extends Activity implements BleManager.Listener {
     }
 
     private void editorAskChange() {
-        Archive.Series s = archive.view(viewerStation, editorSeries);
+        Archive.Series s = archive.view(editorStation, editorSeries);
         int idx = editorSelectedIndex(s);
         if (idx < 0) {
             setEditorStatus("Primero elige un punto de la lista.", true);
             return;
         }
+        if (queueActive || historyActive || archiveWorkActive) {
+            setEditorStatus("Descarga/trabajo de archivo en curso: "
+                    + "no se edita ahora.", true);
+            return;
+        }
         boolean pressure = editorSeries == Archive.SERIES_PRESSURE;
-        double v1 = HistoryUi.parseDecimal(
-                editorTempInput.getText().toString());
+        String t1 = editorTempInput.getText().toString().trim();
+        double v1 = HistoryUi.parseDecimal(t1);
         final int newA;
         final int newB;
         if (pressure) {
-            if (!HistoryUi.validPressure(v1)) {
+            if (t1.length() == 0) {
+                newA = Archive.NO_PRESSURE;
+            } else if (!HistoryUi.validPressure(v1)) {
                 setEditorStatus("Presión no válida: escribe un valor "
-                        + "entre 800 y 1100 hPa (p. ej. 950,0).", true);
+                        + "entre 800 y 1100 hPa (p. ej. 950,0), o "
+                        + "vacío para hueco.", true);
                 return;
+            } else {
+                newA = (int) Math.round(v1 * 10);
             }
-            newA = (int) Math.round(v1 * 10);
-            newB = s.b[idx]; // corregida intacta
+            newB = s.b[idx];
         } else {
-            double v2 = HistoryUi.parseDecimal(
-                    editorHumInput.getText().toString());
-            if (!HistoryUi.validTemp(v1)) {
+            String t2 = editorHumInput.getText().toString().trim();
+            double v2 = HistoryUi.parseDecimal(t2);
+            if (t1.length() > 0 && !HistoryUi.validTemp(v1)) {
                 setEditorStatus("Temperatura no válida: escribe un valor "
-                        + "entre -40 y 60 °C (p. ej. 8,1).", true);
+                        + "entre -40 y 60 °C (p. ej. 8,1), o vacío "
+                        + "para conservar el hueco.", true);
                 return;
             }
-            if (!HistoryUi.validHum(v2)) {
+            if (t2.length() > 0 && !HistoryUi.validHum(v2)) {
                 setEditorStatus("Humedad no válida: escribe un valor "
-                        + "entre 0 y 100 %.", true);
+                        + "entre 0 y 100 %, o vacío para conservar "
+                        + "el hueco.", true);
                 return;
             }
-            newA = (int) Math.round(v1 * 10);
-            newB = (int) Math.round(v2);
+            newA = t1.length() == 0 ? Archive.NO_TEMP
+                    : (int) Math.round(v1 * 10);
+            newB = t2.length() == 0 ? Archive.NO_HUM
+                    : (int) Math.round(v2);
         }
         if (newA == s.a[idx] && newB == s.b[idx]) {
             setEditorStatus("Ese ya es el valor guardado; no hay nada "
@@ -3016,20 +3232,24 @@ public class MainActivity extends Activity implements BleManager.Listener {
             return;
         }
         final long tMin = s.tMin[idx];
+        final String editStation = editorStation;
+        final int editSeries = editorSeries;
         final String name = editorSeriesName(editorSeries);
         final String before = editorValueText(editorSeries,
                 s.a[idx], s.b[idx]);
         final String after = editorValueText(editorSeries, newA, newB);
         new AlertDialog.Builder(this)
                 .setTitle("Cambiar este punto")
-                .setMessage("¿Cambiar " + name + " " + editorWhen(tMin)
+                .setMessage("¿Cambiar " + name + " de la estación "
+                        + stationLabel(editStation) + " "
+                        + editorWhen(tMin)
                         + " de " + before + " a " + after + "?")
                 .setNegativeButton("Cancelar", null)
                 .setPositiveButton("Cambiar",
                         new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int w) {
                         Archive.EditResult r = archive.editPoint(
-                                viewerStation, editorSeries, tMin,
+                                editStation, editSeries, tMin,
                                 newA, newB);
                         if (r.found && r.written) {
                             editorEdited = true;
@@ -3056,7 +3276,12 @@ public class MainActivity extends Activity implements BleManager.Listener {
     }
 
     private void editorAskDelete() {
-        Archive.Series s = archive.view(viewerStation, editorSeries);
+        if (queueActive || historyActive || archiveWorkActive) {
+            setEditorStatus("Descarga/trabajo de archivo en curso: "
+                    + "no se borra ahora.", true);
+            return;
+        }
+        Archive.Series s = archive.view(editorStation, editorSeries);
         int idx = editorSelectedIndex(s);
         if (idx < 0) {
             setEditorStatus("Primero elige un punto de la lista.", true);
@@ -3067,12 +3292,16 @@ public class MainActivity extends Activity implements BleManager.Listener {
         // en el mismo sitio en vez de saltar al punto más reciente.
         final long neighborTMin = idx > 0 ? s.tMin[idx - 1]
                 : (idx + 1 < s.n ? s.tMin[idx + 1] : Long.MIN_VALUE);
+        final String editStation = editorStation;
+        final int editSeries = editorSeries;
         final String name = editorSeriesName(editorSeries);
         final String before = editorValueText(editorSeries,
                 s.a[idx], s.b[idx]);
         new AlertDialog.Builder(this)
                 .setTitle("Borrar este punto")
-                .setMessage("¿Borrar el punto de " + name + " del "
+                .setMessage("¿Borrar el punto de " + name
+                        + " de la estación "
+                        + stationLabel(editStation) + " del "
                         + editorWhen(tMin) + " (" + before + ")? Quedará "
                         + "un hueco en la gráfica.")
                 .setNegativeButton("Cancelar", null)
@@ -3080,7 +3309,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
                         new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int w) {
                         Archive.EditResult r = archive.deletePoint(
-                                viewerStation, editorSeries, tMin);
+                                editStation, editSeries, tMin);
                         if (r.found && r.written) {
                             editorEdited = true;
                             onLog("Editor: borrado el punto de " + name
@@ -3117,7 +3346,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
     private void setBatteryMode(int mode) {
         batteryMode = mode;
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                .putInt("modo_bateria", mode).apply();
+                .putInt("modo_bateria", mode).commit();
         ble.setMaxReconnectAttempts(mode == MODE_ALWAYS ? -1 : 2);
         handler.removeCallbacks(autoDisconnect);
         if (mode == MODE_OPEN) {
@@ -3277,7 +3506,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
 
     private void markDailySynced() {
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                .putString(KEY_LAST_DAILY_SYNC, todayLocal()).apply();
+                .putString(KEY_LAST_DAILY_SYNC, todayLocal()).commit();
     }
 
     /** Corte v3.4: no importar historico anterior a la hora
@@ -3285,13 +3514,13 @@ public class MainActivity extends Activity implements BleManager.Listener {
      *  crece: en conexiones posteriores el anillo de la estacion
      *  sigue conteniendo posiciones de antes del ajuste durante
      *  7 dias, y tampoco deben rellenar huecos entonces. */
-    private void recordHistoryCutoff() {
+    private boolean recordHistoryCutoff() {
         long cutoff = HistoryGuard.historyCutoffMinute(
                 System.currentTimeMillis());
         long prev = historyCutoffMinute();
         if (cutoff > prev) {
             getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                    .putLong(KEY_HISTORY_CUTOFF, cutoff).apply();
+                    .putLong(KEY_HISTORY_CUTOFF, cutoff).commit();
             onLog("Cambio de pilas: no se importará histórico de "
                     + "antes de las "
                     + new SimpleDateFormat("dd/MM HH:mm",
@@ -3299,6 +3528,41 @@ public class MainActivity extends Activity implements BleManager.Listener {
                             new Date(cutoff * 60000L))
                     + " (se grabó con el reloj perdido); lo posterior "
                     + "al ajuste entra con normalidad");
+            // B5: lo ya fusionado en esta conexion antes del
+            // corte se revalida y se retira si era de esta
+            // descarga (SETTINGS tardia tras fusionar Interior).
+            revalidateMergedBeforeCutoff(cutoff);
+            return true;
+        }
+        return false;
+    }
+
+    /** Retira muestras de esta conexion anteriores al corte. */
+    private void revalidateMergedBeforeCutoff(long cutoff) {
+        int removed = 0;
+        String station = archive.currentStation();
+        for (long[] m : mergedThisConnection) {
+            int series = (int) m[0];
+            long tMin = m[1];
+            if (tMin >= cutoff) continue;
+            Archive.Series cur = archive.view(station, series);
+            int at = java.util.Arrays.binarySearch(cur.tMin, 0,
+                    cur.n, tMin);
+            if (at < 0) continue;
+            // Solo si el valor guardado es el que fusionamos: un
+            // valor anterior distinto (conflicto) no se toca.
+            if (cur.a[at] == (int) m[2] && cur.b[at] == (int) m[3]) {
+                Archive.EditResult r = archive.deletePoint(
+                        station, series, tMin);
+                if (r.found && r.written) removed++;
+            }
+        }
+        if (removed > 0) {
+            onLog("Reloj perdido detectado tarde: retiradas "
+                    + removed + " muestras de esta descarga "
+                    + "anteriores al corte de seguridad");
+            refreshViewer();
+            refreshLive();
         }
     }
 
@@ -3329,6 +3593,12 @@ public class MainActivity extends Activity implements BleManager.Listener {
 
     private void logStationClock() {
         if (clockLogged) return;
+        if (pendingForeignAddr != null) {
+            // M2: nada con identidad pendiente: ni corte
+            // persistente ni ajuste de hora a la ajena. Al
+            // aceptarla se vuelve a comprobar.
+            return;
+        }
         byte[] frame = ble.lastSettingsFrame();
         long now = System.currentTimeMillis();
         if (frame == null) {
@@ -3406,6 +3676,11 @@ public class MainActivity extends Activity implements BleManager.Listener {
      */
     private void startBatteryFix(String offsetText, boolean daily) {
         if (!ble.isConnected()) return;
+        if (pendingForeignAddr != null) {
+            onLog("Ajuste de hora no iniciado: identidad de la "
+                    + "estación pendiente de decisión");
+            return;
+        }
         if (batteryFixActive) {
             // Un ajuste diario en curso se convierte en corrección por
             // cambio de pilas si la trama tardía revela el desfase.
@@ -3590,7 +3865,21 @@ public class MainActivity extends Activity implements BleManager.Listener {
      * esta conexion: no se duplica con la automatica.
      */
     private void startAutoSync() {
-        if (!ble.isConnected() || autoSyncActive || autoSyncDone) return;
+        if (!ble.isConnected() || autoSyncActive) return;
+        if (autoSyncDone) {
+            // v4.6: manual pendiente tras ajuste diario arranca.
+            if (pendingManualHistory && !batteryFixActive
+                    && !deferHistoryForClock) {
+                startPendingManualHistory();
+            }
+            return;
+        }
+        if (archiveWorkActive || editorOpen
+                || pendingForeignAddr != null) {
+            handler.removeCallbacks(autoSyncStart);
+            handler.postDelayed(autoSyncStart, 3000);
+            return;
+        }
         if (batteryFixDeferHistory || deferHistoryForClock) return; // primero la hora
         if (historyActive || queueActive) {
             handler.removeCallbacks(autoSyncStart);
@@ -3603,6 +3892,13 @@ public class MainActivity extends Activity implements BleManager.Listener {
         if (elapsed < 4000) {
             handler.removeCallbacks(autoSyncStart);
             handler.postDelayed(autoSyncStart, 4000 - elapsed);
+            return;
+        }
+        // v4.6: sin device-info no se sabe que canales esperar;
+        // esperar (con tope) sin consumir el intento diario.
+        if (state.deviceInfoAt == 0 && elapsed < 30000) {
+            handler.removeCallbacks(autoSyncStart);
+            handler.postDelayed(autoSyncStart, 2000);
             return;
         }
         boolean batteryException = batteryHistoryForced
@@ -3657,6 +3953,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
      */
     private void scheduleAutoDisconnect(long delayMs, String why) {
         handler.removeCallbacks(autoDisconnect);
+        if (pendingForeignAddr != null || zerosDialogOpen) return;
         if (!AutoDisconnectPolicy.mayDisconnect(batteryMode,
                 keepThisSession, ble.isConnected(),
                 queueActive || historyActive, ble.isSyncInProgress(),
@@ -3682,7 +3979,8 @@ public class MainActivity extends Activity implements BleManager.Listener {
     private void startPendingManualHistory() {
         if (!pendingManualHistory || !ble.isConnected()
                 || queueActive || historyActive
-                || deferHistoryForClock || batteryFixDeferHistory) {
+                || deferHistoryForClock || batteryFixDeferHistory
+                || pendingForeignAddr != null) {
             return;
         }
         int selection = pendingManualSelection;
@@ -3696,7 +3994,9 @@ public class MainActivity extends Activity implements BleManager.Listener {
         setHistoryStatus("Conectado. Descargando el histórico "
                 + "forzado…", false);
         startDownloadQueue(channels,
-                DailyHistoryPolicy.ORIGIN_MANUAL);
+                DailyHistoryPolicy.ORIGIN_MANUAL,
+                selection == HistoryUi.ALL
+                        && state.deviceInfoAt > 0);
     }
 
     /**
@@ -3705,15 +4005,46 @@ public class MainActivity extends Activity implements BleManager.Listener {
      * «Descargando…», barra de progreso y estado en vivo.
      */
     private void startDownloadQueue(List<Integer> channels, int origin) {
+        startDownloadQueue(channels, origin,
+                origin != DailyHistoryPolicy.ORIGIN_MANUAL);
+    }
+
+    private void startDownloadQueue(List<Integer> channels, int origin,
+                                    boolean countsForDaily) {
+        if (pendingForeignAddr != null) {
+            setHistoryStatus("Descarga no iniciada: identidad "
+                    + "de la estación pendiente de decisión.", true);
+            return;
+        }
+        if (archiveWorkActive || editorOpen) {
+            setHistoryStatus("Espera a que termine el trabajo de "
+                    + "archivo/editor para descargar; no se ha "
+                    + "consumido el intento diario.", true);
+            if (origin != DailyHistoryPolicy.ORIGIN_MANUAL) {
+                handler.removeCallbacks(autoSyncStart);
+                handler.postDelayed(autoSyncStart, 3000);
+            }
+            return;
+        }
         boolean auto = origin != DailyHistoryPolicy.ORIGIN_MANUAL;
         handler.removeCallbacks(autoSyncStart);
         handler.removeCallbacks(autoDisconnect);
         autoHistorySkippedToday = false;
         if (pendingManualHistory) clearPendingManualHistory();
-        markDailyHistoryAttempt(origin);
+        // v4.6: el intento diario se marca con la primera
+        // escritura probada (onHistoryWriteDone), no al encolar.
+        queueOrigin = origin;
+        queueCountsForDaily = countsForDaily;
+        queueDeviceInfoSeen = state.deviceInfoAt > 0;
+        queueExpectedChannels.clear();
+        queueExpectedChannels.addAll(allHistoryChannels());
+        queueExpectedChannels.addAll(channels);
+        queueStationKey = null;
+        queueAttemptDate = null;
         downloadQueue.clear();
         downloadQueue.addAll(channels);
         queueActive = true;
+        queueReferenceMs = System.currentTimeMillis();
         queueIsAuto = auto;
         queueTotal = channels.size();
         queueIndex = 0;
@@ -3758,6 +4089,13 @@ public class MainActivity extends Activity implements BleManager.Listener {
     }
 
     private void nextInQueue() {
+        if (pendingForeignAddr != null) {
+            // B2: la cola no avanza ni fusiona con identidad
+            // pendiente; se cancela sin guardar lo parcial.
+            cancelDownloadQueue("identidad de la estación "
+                    + "pendiente de decisión");
+            return;
+        }
         historyDraining = false;
         handler.removeCallbacks(historyDrainEnd);
         Integer ch = downloadQueue.poll();
@@ -3768,10 +4106,30 @@ public class MainActivity extends Activity implements BleManager.Listener {
         queueIndex++;
         historyChannel = ch;
         historyAttempt = 1;
+        unprovenRetries = 0;
         historyRetrying = false;
         updateHistoryProgress(HistoryUi.PHASE_ASKING, 0);
         if (!startHistoryInternal(queueIsAuto)) {
-            // No se pudo pedir (sin caracteristica command, etc.)
+            if ((!ble.isServicesReady() || ble.isSyncInProgress()
+                    || ble.isIdentityBlocked())
+                    && HistoryDownloadLogic.queueWaitAllowed(
+                            queueWaits)) {
+                // Esperar acotado (B1), sin quemar intento.
+                queueWaits++;
+                downloadQueue.addFirst(ch);
+                queueIndex--;
+                setHistoryStatus("Esperando a que la estación esté "
+                        + "lista para descargar…", false);
+                handler.postDelayed(new Runnable() {
+                    public void run() {
+                        if (queueActive && !historyActive) {
+                            nextInQueue();
+                        }
+                    }
+                }, 2000);
+                return;
+            }
+            queueWaits = 0;
             queueFailed.add(channelName(ch));
             onLog("Histórico de " + channelName(ch)
                     + ": no se pudo pedir a la estación");
@@ -3817,7 +4175,37 @@ public class MainActivity extends Activity implements BleManager.Listener {
         handler.postDelayed(historyDrainEnd, 2000);
     }
 
+    private int channelByName(String name) {
+        for (int ch = 0; ch <= 10; ch++) {
+            if (channelName(ch).equals(name)) return ch;
+        }
+        return -1;
+    }
+
     private void finishDownloadQueue() {
+        // v4.6: si device-info revelo canales esperados que no
+        // entraron, se añaden y la cola sigue; completa solo con
+        // todos los esperados y device-info presente.
+        if (queueCountsForDaily && ble.isConnected()) {
+            java.util.Set<Integer> done = new java.util.HashSet<Integer>();
+            for (String n : queueNames) done.add(channelByName(n));
+            for (String n : queueIncomplete) done.add(channelByName(n));
+            for (String n : queueFailed) done.add(channelByName(n));
+            for (String n : queueUnsaved) done.add(channelByName(n));
+            List<Integer> missing = new ArrayList<Integer>();
+            for (Integer ch : allHistoryChannels()) {
+                if (!done.contains(ch)) missing.add(ch);
+            }
+            if (!missing.isEmpty()
+                    && queueTotal < queueExpectedChannels.size()
+                            + missing.size()) {
+                downloadQueue.addAll(missing);
+                queueTotal += missing.size();
+                queueExpectedChannels.addAll(missing);
+                nextInQueue();
+                return;
+            }
+        }
         queueActive = false;
         downloadQueue.clear();
         hideDownloadBanner();
@@ -3843,15 +4231,20 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 .append("\n");
         recordDownloadDetail(queueDiagnostics.toString());
         // v4.3: completa solo si todo llego Y quedo guardado.
-        updateDailyHistoryAttemptState(
-                HistoryDownloadLogic.queueComplete(
-                        incomplete.length() > 0, failed.length() > 0,
-                        unsaved.length() > 0, !queueNames.isEmpty())
-                ? DailyHistoryPolicy.STATE_COMPLETE
-                : queueNames.isEmpty() && incomplete.length() == 0
-                        && unsaved.length() == 0
-                ? DailyHistoryPolicy.STATE_NO_DATA
-                : DailyHistoryPolicy.STATE_INCOMPLETE);
+        if (queueCountsForDaily && queueStationKey != null) {
+            boolean completeAll = HistoryDownloadLogic.queueComplete(
+                    incomplete.length() > 0, failed.length() > 0,
+                    unsaved.length() > 0, !queueNames.isEmpty())
+                    && (queueDeviceInfoSeen
+                            || state.deviceInfoAt > 0)
+                    && queueNames.size() >= queueExpectedChannels.size();
+            updateDailyHistoryAttemptState(completeAll
+                    ? DailyHistoryPolicy.STATE_COMPLETE
+                    : queueNames.isEmpty() && incomplete.length() == 0
+                            && unsaved.length() == 0
+                    ? DailyHistoryPolicy.STATE_NO_DATA
+                    : DailyHistoryPolicy.STATE_INCOMPLETE);
+        }
         if (!queueNames.isEmpty() || !queueIncomplete.isEmpty()) {
             java.util.List<String> shown = new ArrayList<String>(queueNames);
             for (String n : queueIncomplete) {
@@ -3861,7 +4254,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
                     incomplete.length() == 0 ? null : incomplete);
             String result = HistoryUi.resultText(names,
                     queueTotal > 1, queueNew, queueAlready,
-                    queueConflicts, failed);
+                    queueConflicts, failed, incomplete);
             if (queueCutoffDiscarded > 0) {
                 result += " " + queueCutoffDiscarded + " horas recibidas "
                         + "de antes del cambio de pilas no se importaron "
@@ -3931,7 +4324,16 @@ public class MainActivity extends Activity implements BleManager.Listener {
         // antes se perdia el acumulador entero si se cortaba la
         // conexion a mitad de canal.
         boolean partialSaved = true;
-        if (historyActive && assembler != null
+        if (pendingForeignAddr != null) {
+            partialSaved = false;
+            if (historyActive && assembler != null
+                    && (assembler.framesTh > 0
+                            || assembler.framesPressure > 0)
+                    && !queueUnsaved.contains(
+                            channelName(historyChannel))) {
+                queueUnsaved.add(channelName(historyChannel));
+            }
+        } else if (historyActive && assembler != null
                 && (assembler.framesTh > 0
                         || assembler.framesPressure > 0)) {
             partialSaved = mergeAssembler("interrumpida: " + why, false);
@@ -3952,8 +4354,10 @@ public class MainActivity extends Activity implements BleManager.Listener {
         handler.removeCallbacks(historyTimeout);
         handler.removeCallbacks(historyIdle);
         if (wasBusy) {
-            updateDailyHistoryAttemptState(
-                    DailyHistoryPolicy.STATE_INTERRUPTED);
+            if (queueCountsForDaily && queueStationKey != null) {
+                updateDailyHistoryAttemptState(
+                        DailyHistoryPolicy.STATE_INTERRUPTED);
+            }
             ble.restoreLiveNotifications();
             queueDiagnostics.append(ble.historyTraceText());
             queueDiagnostics.append("Cola interrumpida: ").append(why)
@@ -4008,6 +4412,11 @@ public class MainActivity extends Activity implements BleManager.Listener {
     }
 
     private void doAutoDisconnect() {
+        if (pendingForeignAddr != null || zerosDialogOpen) {
+            handler.removeCallbacks(autoDisconnect);
+            handler.postDelayed(autoDisconnect, 5000);
+            return;
+        }
         if (!AutoDisconnectPolicy.mayDisconnect(batteryMode,
                 keepThisSession, ble.isConnected(),
                 queueActive || historyActive, ble.isSyncInProgress(),
@@ -4029,19 +4438,31 @@ public class MainActivity extends Activity implements BleManager.Listener {
 
     // ---------------- Permisos / arranque ----------------
 
+    private boolean hasBothPermissions() {
+        if (Build.VERSION.SDK_INT < 31) return true;
+        return checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN)
+                == PackageManager.PERMISSION_GRANTED
+                && checkSelfPermission(
+                        Manifest.permission.BLUETOOTH_CONNECT)
+                == PackageManager.PERMISSION_GRANTED;
+    }
+
     private void ensurePermissions() {
-        if (Build.VERSION.SDK_INT >= 31) {
-            boolean scan = checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN)
+        if (Build.VERSION.SDK_INT >= 31 && !hasBothPermissions()) {
+            boolean scan = checkSelfPermission(
+                    Manifest.permission.BLUETOOTH_SCAN)
                     == PackageManager.PERMISSION_GRANTED;
-            boolean connect = checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
+            boolean connect = checkSelfPermission(
+                    Manifest.permission.BLUETOOTH_CONNECT)
                     == PackageManager.PERMISSION_GRANTED;
-            if (!scan || !connect) {
-                externalActivity = true;
-                requestPermissions(new String[]{
-                        Manifest.permission.BLUETOOTH_SCAN,
-                        Manifest.permission.BLUETOOTH_CONNECT}, REQ_PERMS);
-                return;
-            }
+            onLog("Permisos Bluetooth incompletos: escaneo="
+                    + scan + " conexión=" + connect
+                    + "; se vuelven a pedir");
+            externalActivity = true;
+            requestPermissions(new String[]{
+                    Manifest.permission.BLUETOOTH_SCAN,
+                    Manifest.permission.BLUETOOTH_CONNECT}, REQ_PERMS);
+            return;
         }
         afterPermissions();
     }
@@ -4052,8 +4473,10 @@ public class MainActivity extends Activity implements BleManager.Listener {
         if (code == REQ_PERMS) {
             boolean ok = results.length > 0;
             for (int r : results) if (r != PackageManager.PERMISSION_GRANTED) ok = false;
-            if (ok) afterPermissions();
+            externalActivity = false;
+            if (ok && hasBothPermissions()) afterPermissions();
             else {
+                permissionsReady = false;
                 if (pendingManualHistory) {
                     clearPendingManualHistory();
                     setHistoryStatus("Sin permisos Bluetooth no se "
@@ -4085,7 +4508,9 @@ public class MainActivity extends Activity implements BleManager.Listener {
             externalActivity = true;
             try {
                 startActivity(new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE));
-            } catch (Exception ignored) {
+            } catch (Exception e) {
+                externalActivity = false;
+                toast("Activa el Bluetooth para buscar la estación.");
             }
             return;
         }
@@ -4146,7 +4571,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 .putString(KEY_NAME, name)
                 .remove(KEY_ADDR);
         if (name != null) ed.putString("nombre_" + key, name);
-        ed.apply();
+        ed.commit();
         if (name != null) stationNames.put(key, name);
         // Si la descarga migrada de hoy estaba bajo sin_identificar,
         // pasa a esta estacion; otra estacion distinta no hereda el
@@ -4330,7 +4755,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
     // ---- Trabajo de archivo en segundo plano (v4.3) ----
 
     private boolean archiveWorkBusy() {
-        if (archiveWorkActive) {
+        if (archiveWorkActive || PROCESS_ARCHIVE_WORK.get()) {
             toast("Ya hay un trabajo de archivo en curso; espera a "
                     + "que termine.");
             return true;
@@ -4339,10 +4764,20 @@ public class MainActivity extends Activity implements BleManager.Listener {
             toast("Espera a que termine la descarga del histórico.");
             return true;
         }
+        if (editorOpen) {
+            toast("Cierra el editor de puntos primero.");
+            return true;
+        }
         return false;
     }
 
     private void showArchiveWork(String title, boolean cancellable) {
+        if (destroyed || isFinishing()) return;
+        if (!PROCESS_ARCHIVE_WORK.compareAndSet(false, true)) {
+            toast("Ya hay un trabajo de archivo en curso; espera a "
+                    + "que termine.");
+            return;
+        }
         archiveWorkActive = true;
         archiveWorkCancelled.set(false);
         LinearLayout box = new LinearLayout(this);
@@ -4370,10 +4805,42 @@ public class MainActivity extends Activity implements BleManager.Listener {
                     if (archiveWorkText != null) {
                         archiveWorkText.setText("Cancelando…");
                     }
+                    java.io.OutputStream stream = archiveWorkStream;
+                    if (stream != null) {
+                        new Thread(new Runnable() {
+                            public void run() {
+                                try { stream.close(); }
+                                catch (Exception ignored) {}
+                            }
+                        }, "cancelar-exportacion").start();
+                    }
                 }
             });
         }
         archiveWorkDialog = b.show();
+        if (cancellable) {
+            // v4.4: Cancelar no cierra el dialogo: se ve
+            // «Cancelando…» hasta que el hilo termina de verdad.
+            archiveWorkDialog.getButton(
+                    DialogInterface.BUTTON_NEGATIVE)
+                    .setOnClickListener(new View.OnClickListener() {
+                public void onClick(View v) {
+                    archiveWorkCancelled.set(true);
+                    if (archiveWorkText != null) {
+                        archiveWorkText.setText("Cancelando…");
+                    }
+                    java.io.OutputStream stream = archiveWorkStream;
+                    if (stream != null) {
+                        new Thread(new Runnable() {
+                            public void run() {
+                                try { stream.close(); }
+                                catch (Exception ignored) {}
+                            }
+                        }, "cancelar-exportacion").start();
+                    }
+                }
+            });
+        }
     }
 
     private Archive.ExportListener exportListener() {
@@ -4384,7 +4851,8 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 if (archiveWorkCancelled.get()) return false;
                 handler.post(new Runnable() {
                     public void run() {
-                        if (archiveWorkProgress == null) return;
+                        if (destroyed
+                                || archiveWorkProgress == null) return;
                         archiveWorkProgress.setIndeterminate(total <= 0);
                         if (total > 0) {
                             archiveWorkProgress.setMax(total);
@@ -4406,8 +4874,13 @@ public class MainActivity extends Activity implements BleManager.Listener {
 
     private void finishArchiveWork() {
         archiveWorkActive = false;
+        PROCESS_ARCHIVE_WORK.set(false);
+        archiveWorkStream = null;
         if (archiveWorkDialog != null) {
-            archiveWorkDialog.dismiss();
+            if (!destroyed) {
+                try { archiveWorkDialog.dismiss(); }
+                catch (Exception ignored) {}
+            }
             archiveWorkDialog = null;
         }
         archiveWorkProgress = null;
@@ -4417,9 +4890,13 @@ public class MainActivity extends Activity implements BleManager.Listener {
 
     private void refreshPendingBackupButton() {
         if (pendingBackupButton == null || archive == null) return;
-        boolean pending = archive.pendingRestoreBackup() != null;
+        boolean pending = archive.pendingRestoreBackup() != null
+                || archive.recoveryBlocked();
         pendingBackupButton.setEnabled(pending);
         pendingBackupButton.setAlpha(pending ? 1f : 0.45f);
+        pendingBackupButton.setText(archive.recoveryBlocked()
+                ? "Recuperación del archivo pendiente"
+                : "Respaldo anterior pendiente");
     }
 
     @Override
@@ -4436,25 +4913,54 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 public void run() {
                     java.io.OutputStream out = null;
                     try {
-                        out = getContentResolver().openOutputStream(uri);
+                        // v4.6: validar la foto ANTES de truncar el
+                        // destino SAF; si se rechaza, intacto.
+                        Archive.PreparedCsv prepared =
+                                archive.prepareCsv(exportListener());
+                        out = getContentResolver().openOutputStream(uri, "wt");
                         if (out == null) {
                             throw new Exception("destino no disponible");
                         }
-                        final int rows = archive.exportCsv(out,
+                        archiveWorkStream = out;
+                        final Archive.ExportResult res =
+                                archive.exportPreparedCsv(prepared, out,
                                 java.time.ZoneId.systemDefault(),
-                                stationNames, sensorNames,
+                                new java.util.HashMap<String, String>(
+                                        stationNames),
+                                new java.util.HashMap<Integer, String>(
+                                        sensorNames),
                                 exportListener());
+                        final int rows = res.rows;
                         out.flush();
+                        // v4.4: exito solo tras cerrar de verdad; un
+                        // fallo al cerrar es un fallo de exportacion,
+                        // no un exito con el fichero a medias.
+                        out.close();
+                        out = null;
+                        if (archiveWorkCancelled.get()) {
+                            throw new Exception("exportacion "
+                                    + "cancelada por el usuario");
+                        }
                         handler.post(new Runnable() {
                             public void run() {
+                                if (destroyed) return;
                                 finishArchiveWork();
                                 onLog("CSV exportado: " + rows
-                                        + " muestras");
-                                toast("CSV exportado: " + rows
-                                        + " muestras.");
+                                        + " muestras"
+                                        + (res.warning != null
+                                                ? " · " + res.warning
+                                                : ""));
+                                if (res.warning != null) {
+                                    showMessage("CSV exportado con aviso",
+                                            rows + " muestras. "
+                                                    + res.warning);
+                                } else {
+                                    toast("CSV exportado: " + rows
+                                            + " muestras.");
+                                }
                             }
                         });
-                    } catch (final Exception e) {
+                    } catch (final Throwable e) {
                         final boolean cancelled =
                                 archiveWorkCancelled.get();
                         handler.post(new Runnable() {
@@ -4487,26 +4993,52 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 public void run() {
                     java.io.OutputStream out = null;
                     try {
-                        out = getContentResolver().openOutputStream(uri);
+                        Archive.PreparedBackup prepared =
+                                archive.prepareBackup(
+                                new java.util.HashMap<String, String>(
+                                        stationNames),
+                                exportListener());
+                        out = getContentResolver().openOutputStream(uri, "wt");
                         if (out == null) {
                             throw new Exception("destino no disponible");
                         }
-                        final int series = archive.exportBackup(out,
-                                stationNames, exportListener());
+                        archiveWorkStream = out;
+                        final Archive.ExportResult res =
+                                archive.exportPreparedBackup(prepared,
+                                        out, exportListener());
+                        final int series = res.series;
                         out.flush();
-                        final int samples = archive.totalSamples();
+                        out.close();
+                        out = null;
+                        if (archiveWorkCancelled.get()) {
+                            throw new Exception("exportacion "
+                                    + "cancelada por el usuario");
+                        }
+                        final long samples = res.samples;
                         handler.post(new Runnable() {
                             public void run() {
+                                if (destroyed) return;
                                 finishArchiveWork();
                                 onLog("Copia del archivo exportada: "
                                         + series + " series, " + samples
-                                        + " muestras");
-                                toast("Copia exportada: " + series
-                                        + " series, " + samples
-                                        + " muestras.");
+                                        + " muestras"
+                                        + (res.warning != null
+                                                ? " · " + res.warning
+                                                : ""));
+                                if (res.warning != null) {
+                                    showMessage("Copia exportada con aviso",
+                                            series + " series, "
+                                                    + samples
+                                                    + " muestras. "
+                                                    + res.warning);
+                                } else {
+                                    toast("Copia exportada: " + series
+                                            + " series, " + samples
+                                            + " muestras.");
+                                }
                             }
                         });
-                    } catch (final Exception e) {
+                    } catch (final Throwable e) {
                         final boolean cancelled =
                                 archiveWorkCancelled.get();
                         handler.post(new Runnable() {
@@ -4553,9 +5085,10 @@ public class MainActivity extends Activity implements BleManager.Listener {
                                 confirmImport();
                             }
                         });
-                    } catch (final Exception e) {
+                    } catch (final Throwable e) {
                         handler.post(new Runnable() {
                             public void run() {
+                                if (destroyed) return;
                                 finishArchiveWork();
                                 pendingBackup = null;
                                 onLog("Copia no válida, no se ha tocado "
@@ -4587,14 +5120,62 @@ public class MainActivity extends Activity implements BleManager.Listener {
      * respaldo antiguo sin mas.
      */
     private void offerPendingRestore() {
+        if (destroyed || isFinishing() || archive == null) return;
         final String pending = archive.pendingRestoreBackup();
-        if (pending == null) return;
+        if (pending == null && !archive.recoveryBlocked()) return;
+        String msg = archive.recoveryMessage() != null
+                ? archive.recoveryMessage()
+                : "Una sustitución anterior no pudo verificarse. "
+                        + "Tu archivo anterior sigue apartado dentro "
+                        + "de la app. ¿Quieres restaurarlo?";
+        if (pending == null) {
+            // v4.6: sin pendingAside tampoco hay callejon: se
+            // puede descartar la recuperacion si el archivo
+            // actual verifica, o sustituir conservando restos.
+            AlertDialog d = new AlertDialog.Builder(this)
+                    .setTitle("Recuperación del archivo")
+                    .setMessage(msg + "\n\nSalidas: descartar la "
+                            + "recuperación (solo si el archivo "
+                            + "actual verifica entero) o importar "
+                            + "una copia sustituyendo y conservando "
+                            + "los restos apartados.")
+                    .setNegativeButton("Ahora no", null)
+                    .setPositiveButton("Descartar recuperación",
+                            new DialogInterface.OnClickListener() {
+                        public void onClick(DialogInterface dd, int w) {
+                            if (archiveWorkBusy()) return;
+                            showArchiveWork("Descartando recuperación",
+                                    false);
+                            new Thread(new Runnable() {
+                                public void run() {
+                                    boolean ok = false;
+                                    try {
+                                        ok = archive.discardRecovery();
+                                    } catch (Throwable ignored) {}
+                                    final boolean fok = ok;
+                                    handler.post(new Runnable() {
+                                        public void run() {
+                                            if (destroyed) return;
+                                            finishArchiveWork();
+                                            toast(fok
+                                                    ? "Recuperación descartada; archivo actual verificado."
+                                                    : "No se pudo descartar; se conserva todo.");
+                                            refreshPendingBackupButton();
+                                            refreshViewer();
+                                            refreshLive();
+                                        }
+                                    });
+                                }
+                            }, "descartar-recuperacion").start();
+                        }
+                    })
+                    .show();
+            openDialogs.add(d);
+            return;
+        }
         new AlertDialog.Builder(this)
                 .setTitle("Archivo anterior conservado")
-                .setMessage("Una sustitución anterior no pudo "
-                        + "verificarse. Tu archivo anterior sigue "
-                        + "apartado dentro de la app. ¿Quieres "
-                        + "restaurarlo?")
+                .setMessage(msg)
                 .setNegativeButton("Ahora no", null)
                 .setNeutralButton("Descartar el respaldo",
                         new DialogInterface.OnClickListener() {
@@ -4609,11 +5190,19 @@ public class MainActivity extends Activity implements BleManager.Listener {
                         showArchiveWork("Restaurando el respaldo", false);
                         new Thread(new Runnable() {
                             public void run() {
-                                final boolean ok =
-                                        archive.restorePendingBackup();
+                                boolean ok0 = false;
+                                try {
+                                    ok0 = archive.restorePendingBackup();
+                                } catch (Throwable ignored) {}
+                                final boolean ok = ok0;
+                                final String warn = archive.lastWarning();
                                 handler.post(new Runnable() {
                                     public void run() {
+                                        if (destroyed) return;
                                         finishArchiveWork();
+                                        if (warn != null) {
+                                            showMessage("Aviso", warn);
+                                        }
                                         if (ok) {
                                             toast("Archivo anterior "
                                                     + "restaurado y "
@@ -4634,6 +5223,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
                                         refreshStationDropdown();
                                         refreshViewer();
                                         refreshLive();
+                                        if (ok) offerPendingRestore();
                                     }
                                 });
                             }
@@ -4648,7 +5238,9 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 .setTitle("Descartar el respaldo")
                 .setMessage("Se eliminará el archivo anterior apartado "
                         + "y ya no podrá restaurarse. El archivo actual "
-                        + "no se toca. ¿Seguro?")
+                        + "no se toca, y solo se descartará si el "
+                        + "histórico actual verifica entero; si no, "
+                        + "el respaldo se conservará. ¿Seguro?")
                 .setNegativeButton("Cancelar", null)
                 .setPositiveButton("Descartar el respaldo",
                         new DialogInterface.OnClickListener() {
@@ -4657,11 +5249,19 @@ public class MainActivity extends Activity implements BleManager.Listener {
                         showArchiveWork("Descartando el respaldo", false);
                         new Thread(new Runnable() {
                             public void run() {
-                                final boolean ok =
-                                        archive.discardPendingBackup();
+                                boolean ok0 = false;
+                                try {
+                                    ok0 = archive.discardPendingBackup();
+                                } catch (Throwable ignored) {}
+                                final boolean ok = ok0;
+                                final String warn = archive.lastWarning();
                                 handler.post(new Runnable() {
                                     public void run() {
+                                        if (destroyed) return;
                                         finishArchiveWork();
+                                        if (warn != null) {
+                                            showMessage("Aviso", warn);
+                                        }
                                         if (ok) {
                                             toast("Respaldo anterior "
                                                     + "descartado.");
@@ -4673,11 +5273,17 @@ public class MainActivity extends Activity implements BleManager.Listener {
                                                     "El respaldo sigue "
                                                             + "conservado "
                                                             + "dentro de la "
-                                                            + "app.");
+                                                            + "app. Solo se "
+                                                            + "descarta si "
+                                                            + "el histórico "
+                                                            + "actual "
+                                                            + "verifica "
+                                                            + "entero.");
                                         }
                                         refreshStationDropdown();
                                         refreshViewer();
                                         refreshLive();
+                                        if (ok) offerPendingRestore();
                                     }
                                 });
                             }
@@ -4703,7 +5309,33 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 })
                 .setNeutralButton("Sustituir", new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int w) {
-                        applyImport(true);
+                        if (archive.pendingRestoreBackup() != null
+                                || archive.recoveryBlocked()) {
+                            new AlertDialog.Builder(MainActivity.this)
+                                    .setTitle("Hay una recuperación pendiente")
+                                    .setMessage("Sustituir sin más "
+                                            + "destruiría el diario/"
+                                            + "respaldo anterior. "
+                                            + "¿Sustituir conservando "
+                                            + "esos restos apartados "
+                                            + "dentro de la app?")
+                                    .setNegativeButton("Cancelar", null)
+                                    .setPositiveButton(
+                                            "Sustituir conservando",
+                                            new DialogInterface.OnClickListener() {
+                                        public void onClick(
+                                                DialogInterface dd,
+                                                int ww) {
+                                            replacePreservingRecovery =
+                                                    true;
+                                            applyImport(true);
+                                        }
+                                    })
+                                    .show();
+                        } else {
+                            replacePreservingRecovery = false;
+                            applyImport(true);
+                        }
                     }
                 })
                 .setPositiveButton("Fusionar", new DialogInterface.OnClickListener() {
@@ -4726,9 +5358,13 @@ public class MainActivity extends Activity implements BleManager.Listener {
                     String result;
                     String partialError = null;
                     if (replace) {
-                        String aside = archive.importBackupReplace(backup);
+                        String aside = archive.importBackupReplace(
+                                backup, replacePreservingRecovery);
                         result = "Archivo sustituido por la copia. El "
                                 + "anterior quedó apartado dentro de la app.";
+                        if (archive.lastWarning() != null) {
+                            result += " " + archive.lastWarning();
+                        }
                         final String log = result + " Apartado en " + aside;
                         handler.post(new Runnable() {
                             public void run() { onLog(log); }
@@ -4737,12 +5373,17 @@ public class MainActivity extends Activity implements BleManager.Listener {
                         Archive.BackupMergeResult merged =
                                 archive.importBackupMergeWithReport(backup);
                         result = "Copia fusionada: " + merged.added
-                                + " muestras nuevas guardadas.";
+                                + " muestras nuevas, " + merged.completed
+                                + " completadas, " + merged.conflicts
+                                + " conflictos (manda el archivo), "
+                                + merged.unchanged + " ya estaban.";
+                        if (merged.warning != null) {
+                            result += " " + merged.warning;
+                        }
                         if (merged.partial()) {
-                            result = "Fusión parcial: " + merged.added
-                                    + " muestras nuevas guardadas, pero "
-                                    + merged.seriesFailed + " serie(s) no "
-                                    + "se pudieron guardar.";
+                            result = "Fusión parcial: " + result + " "
+                                    + merged.seriesFailed
+                                    + " serie(s) no se pudieron guardar.";
                             partialError = merged.firstError;
                         }
                     }
@@ -4756,11 +5397,22 @@ public class MainActivity extends Activity implements BleManager.Listener {
                                             .edit();
                             for (java.util.Map.Entry<String, String> e
                                     : backup.names.entrySet()) {
-                                stationNames.put(e.getKey(), e.getValue());
+                                if (!backup.data.containsKey(e.getKey())) {
+                                    continue;
+                                }
+                                String cleanName = e.getValue() == null
+                                        ? "" : e.getValue().trim();
+                                if (cleanName.length() > 60) {
+                                    cleanName = cleanName.substring(0, 60);
+                                }
+                                if (cleanName.length() == 0) continue;
+                                stationNames.put(e.getKey(), cleanName);
                                 ed.putString("nombre_" + e.getKey(),
-                                        e.getValue());
+                                        cleanName);
                             }
-                            ed.apply();
+                            ed.commit();
+                            invalidateForecastLearning(
+                                    "archivo importado");
                             onLog(finalResult
                                     + (finalPartial != null
                                             ? " " + finalPartial : ""));
@@ -4776,9 +5428,10 @@ public class MainActivity extends Activity implements BleManager.Listener {
                             offerLinkAfterImport(backup);
                         }
                     });
-                } catch (final Exception e) {
+                } catch (final Throwable e) {
                     handler.post(new Runnable() {
                         public void run() {
+                            if (destroyed) return;
                             finishArchiveWork();
                             onLog("Fallo al importar la copia: "
                                     + e.getMessage());
@@ -4870,8 +5523,9 @@ public class MainActivity extends Activity implements BleManager.Listener {
                                         + "estación de origen solo se "
                                         + "eliminará tras verificar en "
                                         + "disco que todo quedó guardado; "
-                                        + "si hay conflictos, se "
-                                        + "conservará.")
+                                        + "si hay conflictos no se "
+                                        + "tocará ninguna serie y se "
+                                        + "conservará el origen.")
                                 .setNegativeButton("Cancelar", null)
                                 .setPositiveButton("Vincular",
                                         new DialogInterface.OnClickListener() {
@@ -4893,23 +5547,39 @@ public class MainActivity extends Activity implements BleManager.Listener {
         showArchiveWork("Vinculando el histórico", false);
         new Thread(new Runnable() {
             public void run() {
-                final Archive.LinkResult r =
-                        archive.linkStation(source, target);
+                Archive.LinkResult r0;
+                try {
+                    r0 = archive.linkStation(source, target);
+                } catch (Throwable e) {
+                    r0 = new Archive.LinkResult();
+                    r0.error = String.valueOf(e.getMessage());
+                }
+                final Archive.LinkResult r = r0;
                 handler.post(new Runnable() {
                     public void run() {
+                        if (destroyed) return;
                         finishArchiveWork();
                         if (r.linked()) {
                             stationNames.remove(source);
                             getSharedPreferences(PREFS, MODE_PRIVATE)
                                     .edit()
                                     .remove("nombre_" + source)
-                                    .apply();
+                                    .commit();
+                            invalidateForecastLearning(
+                                    "histórico vinculado");
                             if (source.equals(viewerStation)) {
                                 viewerStation = target;
                             }
                             toast("Histórico vinculado: " + r.added
-                                    + " muestras nuevas en la estación "
-                                    + "actual.");
+                                    + " muestras nuevas, " + r.completed
+                                    + " completadas"
+                                    + (r.extrasPreserved > 0
+                                            ? ", " + r.extrasPreserved
+                                                    + " fichero(s) "
+                                                    + "corrupto(s)/resto(s) "
+                                                    + "conservados"
+                                            : "")
+                                    + " en la estación actual.");
                             onLog("Historico importado vinculado de "
                                     + source + " a " + target);
                         } else {
@@ -4984,7 +5654,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
         }
         if (batteryFixActive) {
             // No se escribe a ciegas: conexión mantenida y decisión
-            // explícita de el usuario.
+            // explícita del usuario.
             batteryFixWaitingDecision = true;
             batteryFixSyncLevel = 1;
             showBatteryFix(autoFixTitle + " (" + batteryFixOffsetText
@@ -4995,7 +5665,8 @@ public class MainActivity extends Activity implements BleManager.Listener {
                     + "posible (" + reason + "); conexión mantenida, "
                     + "esperando decisión");
         }
-        new AlertDialog.Builder(this)
+        zerosDialogOpen = true;
+        AlertDialog zerosDialog = new AlertDialog.Builder(this)
                 .setTitle("No se ha sincronizado la hora")
                 .setMessage("No se ha podido leer la configuración actual de "
                         + "la estación (" + reason + "), así que no se ha "
@@ -5008,6 +5679,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 .setNegativeButton("No escribir",
                         new DialogInterface.OnClickListener() {
                             public void onClick(DialogInterface d, int w) {
+                                zerosDialogOpen = false;
                                 if (batteryFixActive
                                         && batteryFixWaitingDecision) {
                                     batteryFixWaitingDecision = false;
@@ -5020,15 +5692,64 @@ public class MainActivity extends Activity implements BleManager.Listener {
                                             + batteryFixSyncText);
                                     afterBatteryFixSync();
                                 }
+                                rescheduleDisconnectAfterSyncDecision();
                             }
                         })
                 .setPositiveButton("Escribir con ceros igualmente",
                         new DialogInterface.OnClickListener() {
                             public void onClick(DialogInterface d, int w) {
-                                ble.syncTimeForceZeros();
+                                zerosDialogOpen = false;
+                                if (!ble.syncTimeForceZeros()
+                                        && batteryFixActive
+                                        && batteryFixWaitingDecision) {
+                                    batteryFixWaitingDecision = false;
+                                    batteryFixSyncResolved = true;
+                                    batteryFixSyncLevel = 2;
+                                    batteryFixSyncText = "Hora no "
+                                            + "ajustada (no se pudo "
+                                            + "escribir con ceros: sin "
+                                            + "conexión o servicios)";
+                                    onLog("Corrección automática: "
+                                            + batteryFixSyncText);
+                                    afterBatteryFixSync();
+                                    rescheduleDisconnectAfterSyncDecision();
+                                } else if (!ble.isSyncInProgress()) {
+                                    rescheduleDisconnectAfterSyncDecision();
+                                }
+                            }
+                        })
+                .setOnCancelListener(
+                        new DialogInterface.OnCancelListener() {
+                            public void onCancel(DialogInterface d) {
+                                zerosDialogOpen = false;
+                                // v4.6: cancelar = no escribir; sin
+                                // cuelgue de batteryFix.
+                                if (batteryFixActive
+                                        && batteryFixWaitingDecision) {
+                                    batteryFixWaitingDecision = false;
+                                    batteryFixSyncResolved = true;
+                                    batteryFixSyncLevel = 1;
+                                    batteryFixSyncText = "Hora no "
+                                            + "ajustada (diálogo "
+                                            + "cancelado)";
+                                    afterBatteryFixSync();
+                                }
+                                rescheduleDisconnectAfterSyncDecision();
                             }
                         })
                 .show();
+        openDialogs.add(zerosDialog);
+    }
+
+    /** B6: ninguna salida del dialogo de ceros deja conexion
+     *  zombi: se reprograma la desconexion automatica. */
+    private void rescheduleDisconnectAfterSyncDecision() {
+        if (ble.isConnected() && !queueActive && !historyActive
+                && !pendingManualHistory && !batteryFixActive) {
+            scheduleAutoDisconnect(
+                    AutoDisconnectPolicy.AFTER_DOWNLOAD_MS,
+                    "fin de decision de sincronizacion");
+        }
     }
 
     private void startScanFlow() {
@@ -5069,6 +5790,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
     @Override
     protected void onStart() {
         super.onStart();
+        if (!archiveReady) return;
         // Modo «mientras la app esta abierta»: al volver a primer plano
         // reconectar salvo desconexion manual. El historico automatico
         // sigue siendo solo primera conexion del dia.
@@ -5088,6 +5810,17 @@ public class MainActivity extends Activity implements BleManager.Listener {
     protected void onResume() {
         super.onResume();
         externalActivity = false;
+        if (!archiveReady) return;
+        // v4.6: al volver de activar Bluetooth/permisos, reanudar.
+        if (!permissionsReady && hasBothPermissions()
+                && ble.hasAdapter() && ble.isEnabled()) {
+            afterPermissions();
+        } else if (permissionsReady && ble.isEnabled()
+                && !ble.isConnected() && !ble.isWantConnected()
+                && !ble.isScanning() && !userDisconnected
+                && pendingManualHistory) {
+            // sigue abajo con la reconexion pendiente
+        }
         if (pendingManualHistory && !ble.isConnected()
                 && !ble.isWantConnected() && !ble.isScanning()
                 && permissionsReady && ble.isEnabled()) {
@@ -5198,11 +5931,48 @@ public class MainActivity extends Activity implements BleManager.Listener {
     }
 
     protected void onDestroy() {
-        archiveWorkCancelled.set(true);
+        destroyed = true;
+        // v4.7 (M3): cerrar el flujo SAF fuera del hilo principal
+        // y solo si la app termina; si es recreacion, el trabajo
+        // global sigue y no se duplica en la nueva Activity.
+        if (isFinishing()) {
+            archiveWorkCancelled.set(true);
+            final java.io.OutputStream stream = archiveWorkStream;
+            archiveWorkStream = null;
+            if (stream != null) {
+                new Thread(new Runnable() {
+                    public void run() {
+                        try { stream.close(); }
+                        catch (Exception ignored) {}
+                    }
+                }, "cerrar-saf").start();
+            }
+        }
+        if (ble != null) ble.shutdown();
+        handler.removeCallbacksAndMessages(null);
         if (archiveWorkDialog != null) {
             archiveWorkDialog.dismiss();
             archiveWorkDialog = null;
         }
+        for (AlertDialog d : new ArrayList<AlertDialog>(openDialogs)) {
+            try { d.dismiss(); } catch (Exception ignored) {}
+        }
+        openDialogs.clear();
+        if (foreignStationDialog != null) {
+            foreignStationDialog.dismiss();
+            foreignStationDialog = null;
+        }
+        dismissPopup(editorSeriesPopup);
+        dismissPopup(sensorsPopup);
+        dismissPopup(stationPopup);
+        dismissPopup(rangePopup);
+        if (editorOverlay != null
+                && editorOverlay.getParent() instanceof ViewGroup) {
+            ((ViewGroup) editorOverlay.getParent())
+                    .removeView(editorOverlay);
+        }
+        editorOverlay = null;
+        editorOpen = false;
         stopIceBlink();
         if (archive != null) archive.flush();
         handler.removeCallbacks(historyTimeout);
@@ -5219,15 +5989,44 @@ public class MainActivity extends Activity implements BleManager.Listener {
     // ---------------- BleManager.Listener ----------------
 
     public void onLog(String msg) {
-        logLines.add(0, timeFmt.format(new Date()) + " " + msg);
+        // M5: linea acotada y repetidas consecutivas deduplicadas.
+        String capped = HistoryUi.capText(msg, 2000);
+        String line = timeFmt.format(new Date()) + " " + capped;
+        if (!logLines.isEmpty()) {
+            String prev = logLines.get(0);
+            String prevMsg = prev.length() > 9
+                    ? prev.substring(9) : prev;
+            // Quitar contador (xN) previo para comparar.
+            prevMsg = prevMsg.replaceAll(" \\(x[0-9]+\\)$", "");
+            if (prevMsg.equals(capped)) {
+                int n = 2;
+                java.util.regex.Matcher m = java.util.regex.Pattern
+                        .compile(" \\(x([0-9]+)\\)$").matcher(prev);
+                if (m.find()) n = Integer.parseInt(m.group(1)) + 1;
+                logLines.set(0, line + " (x" + n + ")");
+                refreshDiag();
+                return;
+            }
+        }
+        logLines.add(0, line);
         while (logLines.size() > 40) logLines.remove(logLines.size() - 1);
         refreshDiag();
     }
 
     public void onScanChanged() {
+        if (destroyed || scanRefreshQueued) return;
+        scanRefreshQueued = true;
+        handler.postDelayed(new Runnable() {
+            public void run() {
+                scanRefreshQueued = false;
+                if (!destroyed) refreshScanList();
+            }
+        }, 400);
+    }
+
+    private void refreshScanList() {
         refreshButtons();
-        devicesBox.removeAllViews();
-        List<BleManager.Seen> list = new ArrayList<BleManager.Seen>(ble.seen.values());
+        List<BleManager.Seen> list = ble.seenSnapshot();
         // Estación primero, luego por RSSI
         java.util.Collections.sort(list, new java.util.Comparator<BleManager.Seen>() {
             public int compare(BleManager.Seen a, BleManager.Seen b) {
@@ -5235,12 +6034,24 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 return b.rssi - a.rssi;
             }
         });
+        // v4.6: firma + tope; no recrear 200 botones por anuncio.
+        StringBuilder sig = new StringBuilder();
+        int shown = Math.min(list.size(), 50);
+        for (int i = 0; i < shown; i++) {
+            BleManager.Seen s = list.get(i);
+            sig.append(s.address).append('|')
+                    .append(s.rssi / 5).append(';');
+        }
+        sig.append(ble.isScanning());
+        if (sig.toString().equals(scanSignature)) return;
+        scanSignature = sig.toString();
+        devicesBox.removeAllViews();
         if (list.isEmpty()) {
             devicesBox.addView(text(ble.isScanning() ? "Buscando..." : "Sin dispositivos",
                     14, false));
             return;
         }
-        for (final BleManager.Seen s : list) {
+        for (final BleManager.Seen s : list.subList(0, shown)) {
             String label = (s.name != null ? s.name : "(sin nombre)")
                     + "  " + s.rssi + " dBm\n" + s.address
                     + (s.isPairing() ? "   ★ ESTACIÓN (emparejamiento)"
@@ -5305,11 +6116,13 @@ public class MainActivity extends Activity implements BleManager.Listener {
         statusView.setText(status);
         if (ble.isConnected()) setDevicesVisible(false);
         if (ble.isConnected() && !wasConnected) {
+            state.reset(); // v4.4: nada de la sesion anterior
             connectedAtMs = System.currentTimeMillis();
             autoSyncDone = false;
             autoHistorySkippedToday = false;
             batteryHistoryForced = false;
             keepThisSession = false; // v3.19: ni la manual mantiene
+            mergedThisConnection.clear();
             connHistoryNew = 0;
             connHistoryConflicts = 0;
             connHistoryCompleted = 0;
@@ -5401,6 +6214,77 @@ public class MainActivity extends Activity implements BleManager.Listener {
         pendingCandidateAddress = null;
         pendingCandidateName = null;
         if (isStation) {
+            String knownHash = getSharedPreferences(PREFS,
+                    MODE_PRIVATE).getString(KEY_ADDR_HASH, null);
+            String salt = getSharedPreferences(PREFS, MODE_PRIVATE)
+                    .getString(KEY_SALT, null);
+            String newHash = salt == null ? null
+                    : BleManager.addressHash(salt, address);
+            if (knownHash != null && newHash != null
+                    && !knownHash.equals(newHash)) {
+                // v4.6: estacion ajena no sobrescribe la identidad
+                // sin confirmacion; hasta decidir no se descarga
+                // en el archivo de la conocida.
+                pendingForeignAddr = address;
+                pendingForeignName = candidateName != null
+                        ? candidateName : name;
+                ble.setIdentityBlocked(true);
+                if (queueActive || historyActive) {
+                    cancelDownloadQueue("estación ajena pendiente "
+                            + "de decisión");
+                }
+                handler.removeCallbacks(autoSyncStart);
+                handler.removeCallbacks(clockLogTimeout);
+                final String addr = address;
+                final String nm = pendingForeignName;
+                foreignStationDialog = new AlertDialog.Builder(this)
+                        .setTitle("Otra estación distinta")
+                        .setMessage("Esta BAR218HG no es la estación "
+                                + "conocida. ¿La guardo como tu "
+                                + "estación (su histórico irá a su "
+                                + "propia serie) o desconecto sin "
+                                + "guardar nada?")
+                        .setPositiveButton("Es mi estación",
+                                new DialogInterface.OnClickListener() {
+                            public void onClick(DialogInterface d,
+                                                int w) {
+                                pendingForeignAddr = null;
+                                ble.setIdentityBlocked(false);
+                                storeStationIdentity(addr, nm);
+                                clockLogged = false;
+                                beginClockLog();
+                                onLog("Estación distinta aceptada "
+                                        + "por el usuario");
+                                handler.removeCallbacks(autoSyncStart);
+                                handler.postDelayed(autoSyncStart,
+                                        1000);
+                            }
+                        })
+                        .setNegativeButton("Desconectar",
+                                new DialogInterface.OnClickListener() {
+                            public void onClick(DialogInterface d,
+                                                int w) {
+                                pendingForeignAddr = null;
+                                ble.forgetTargetIf(addr);
+                                clearPendingManualHistory();
+                                ble.disconnect();
+                                toast("Estación ajena desconectada; "
+                                        + "identidad sin cambiar.");
+                            }
+                        })
+                        .setOnCancelListener(
+                                new DialogInterface.OnCancelListener() {
+                            public void onCancel(DialogInterface d) {
+                                pendingForeignAddr = null;
+                                ble.forgetTargetIf(addr);
+                                clearPendingManualHistory();
+                                ble.disconnect();
+                            }
+                        })
+                        .show();
+                openDialogs.add(foreignStationDialog);
+                return;
+            }
             storeStationIdentity(address,
                     candidateName != null ? candidateName : name);
             onLog("Estación confirmada (servicio BAR218HG): guardada "
@@ -5415,6 +6299,36 @@ public class MainActivity extends Activity implements BleManager.Listener {
 
     public void onWriteDone(String what, boolean ok) {
         // El registro ya lo hace BleManager
+    }
+
+    public void onHistoryWriteDone(int dataType, boolean ok,
+                                   long atMs) {
+        if (destroyed) return;
+        if (!historyActive) return;
+        historyWriteAtMs = atMs;
+        if (ok) {
+            historyWriteProven = true;
+            unprovenRetries = 0;
+            if (assembler != null) {
+                assembler.setCommandAnchor(dataType, atMs);
+            }
+            // Primera escritura probada de una cola que cuenta
+            // para el diario: ahi se marca el intento (v4.6).
+            if (queueCountsForDaily && queueStationKey == null) {
+                markDailyHistoryAttempt(queueOrigin);
+            }
+            handler.removeCallbacks(historyTimeout);
+            handler.postDelayed(historyTimeout, 75000);
+            handler.removeCallbacks(historyIdle);
+            handler.postDelayed(historyIdle, 15000);
+        } else {
+            historyWriteProven = false;
+            // Sin escritura no se quema intento: reintento corto
+            // sin incrementar (finishHistory solo incrementa con
+            // escritura probada).
+            handler.removeCallbacks(historyIdle);
+            handler.postDelayed(historyIdle, 3000);
+        }
     }
 
     public void onFrame(UUID uuid, byte[] data) {
@@ -5443,11 +6357,44 @@ public class MainActivity extends Activity implements BleManager.Listener {
         // guardado en la memoria de la estación.
 
         if (uuid.equals(Protocol.DEVICE_INFO)) {
-            // Sensores registrados conocidos: chips al dia (v3.3).
             refreshHistoryChips();
         }
-        refreshLive();
-        refreshDiag();
+        // v4.6: coalescer; nada O(archivo) por trama en UI.
+        scheduleRefreshLive();
+        scheduleRefreshDiag();
+    }
+
+    private void scheduleRefreshLive() {
+        if (refreshLiveQueued || destroyed) return;
+        refreshLiveQueued = true;
+        handler.postDelayed(new Runnable() {
+            public void run() {
+                refreshLiveQueued = false;
+                if (!destroyed) refreshLive();
+            }
+        }, 250);
+    }
+
+    private void scheduleRefreshDiag() {
+        if (refreshDiagQueued || destroyed) return;
+        refreshDiagQueued = true;
+        handler.postDelayed(new Runnable() {
+            public void run() {
+                refreshDiagQueued = false;
+                if (!destroyed) refreshDiag();
+            }
+        }, 1000);
+    }
+
+    private static String ageText(long atMs) {
+        if (atMs <= 0) return "sin datos recientes";
+        long min = Math.max(0,
+                (System.currentTimeMillis() - atMs) / 60000L);
+        if (min < 1) return "ahora";
+        if (min < 60) return "hace " + min + " min";
+        if (min < 1440) return "hace " + (min / 60) + " h "
+                + (min % 60) + " min";
+        return "hace " + (min / 1440) + " d";
     }
 
     // ---------------- Datos en vivo ----------------
@@ -5499,6 +6446,49 @@ public class MainActivity extends Activity implements BleManager.Listener {
      * calcular la previsión al conectar con el último histórico.
      */
     private ForecastModel.SeriesData forecastSeries(boolean live) {
+        // v4.7 (L3/L6): con cache valida nunca se reconstruye el
+        // archivo entero por refresco, tampoco cuando la presion
+        // en vivo ya no es fresca (antes ese caso caia a la
+        // reconstruccion O(archivo) en cada refresco). El punto
+        // en vivo va en el hueco extra de los arrays cacheados,
+        // sin copiar la serie; caducado >15 min o sensorStale =
+        // sin dato reciente.
+        String key = archive.currentStation() + "|" + exteriorChannel()
+                + "|" + altitudeApp;
+        long gen = Archive.dataGeneration();
+        boolean cacheValid = forecastCache != null
+                && key.equals(forecastCacheKey)
+                && gen == forecastCacheGen;
+        if (cacheValid) {
+            if (!live) return forecastCache;
+            long now = System.currentTimeMillis();
+            StationState.Slot ext = state.slots[exteriorChannel()];
+            boolean pressureFresh = ble.isConnected()
+                    && state.pressureRecent(now);
+            if (!pressureFresh) return forecastCache;
+            ForecastModel.SeriesData base = forecastCache;
+            ForecastModel.SeriesData d =
+                    new ForecastModel.SeriesData();
+            d.tMin = base.tMin;
+            d.sea = base.sea;
+            d.home = base.home;
+            d.temp = base.temp;
+            d.hum = base.hum;
+            int i = base.n;
+            d.n = i + 1;
+            d.tMin[i] = now / 60000L;
+            d.home[i] = state.pressure;
+            float sl = seaLevel(state.pressure, ext.temp);
+            d.sea[i] = Float.isNaN(sl) ? Double.NaN : sl;
+            if (state.sensorRecent(exteriorChannel(), now)) {
+                d.temp[i] = ext.temp;
+                d.hum[i] = ext.hum;
+            } else {
+                d.temp[i] = Double.NaN;
+                d.hum[i] = Double.NaN;
+            }
+            return d;
+        }
         Archive.Series ps = archive.view(archive.currentStation(),
                 Archive.SERIES_PRESSURE);
         Archive.Series es = archive.view(archive.currentStation(),
@@ -5525,30 +6515,14 @@ public class MainActivity extends Activity implements BleManager.Listener {
             v[3] = es.b[i] == Archive.NO_HUM
                     ? Double.NaN : es.b[i];
         }
-        if (live && !Float.isNaN(state.pressure)) {
-            StationState.Slot ext = state.slots[exteriorChannel()];
-            long nowMin = System.currentTimeMillis() / 60000L;
-            double[] v = new double[]{Double.NaN, Double.NaN,
-                    Double.NaN, Double.NaN};
-            v[1] = state.pressure;
-            float sl = seaLevel(state.pressure, ext.temp);
-            boolean corrOk = !Float.isNaN(state.pressureCorrLe)
-                    && state.pressureCorrLe >= 800
-                    && state.pressureCorrLe <= 1100;
-            v[0] = corrOk ? state.pressureCorrLe : sl;
-            if (ext.hasData()) {
-                v[2] = ext.temp;
-                v[3] = ext.hum;
-            }
-            map.put(nowMin, v);
-        }
         ForecastModel.SeriesData d = new ForecastModel.SeriesData();
         d.n = map.size();
-        d.tMin = new long[d.n];
-        d.sea = new double[d.n];
-        d.home = new double[d.n];
-        d.temp = new double[d.n];
-        d.hum = new double[d.n];
+        // Hueco extra para el punto en vivo sin copiar (L3).
+        d.tMin = new long[d.n + 1];
+        d.sea = new double[d.n + 1];
+        d.home = new double[d.n + 1];
+        d.temp = new double[d.n + 1];
+        d.hum = new double[d.n + 1];
         int i = 0;
         for (java.util.Map.Entry<Long, double[]> e : map.entrySet()) {
             d.tMin[i] = e.getKey();
@@ -5558,7 +6532,24 @@ public class MainActivity extends Activity implements BleManager.Listener {
             d.hum[i] = e.getValue()[3];
             i++;
         }
-        return d;
+        forecastCache = d;
+        forecastCacheKey = key;
+        forecastCacheGen = gen;
+        return live ? forecastSeries(true) : d;
+    }
+
+    private void invalidateForecastLearning(String why) {
+        // v4.6: altitud/canal Exterior/archivo nuevo invalidan lo
+        // aprendido con otro criterio.
+        String station = archive.currentStation();
+        forecastLearning = new ForecastModel.Learning();
+        forecastLearningStation = station;
+        forecastTrainedThrough = -1;
+        forecastCache = null;
+        forecastCacheKey = "";
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .remove("prevision_aprendizaje_" + station).commit();
+        onLog("Previsión: aprendizaje invalidado (" + why + ")");
     }
 
     private void updateForecastCard() {
@@ -5580,13 +6571,14 @@ public class MainActivity extends Activity implements BleManager.Listener {
         if (lastArchive != forecastTrainedThrough) {
             forecastTrainedThrough = lastArchive;
             long before = forecastLearning.processedThroughMin;
-            forecastLearning.trainRetrospective(archiveData, 1500);
+            forecastLearning.trainRetrospective(archiveData, 1500,
+                    System.currentTimeMillis() / 60000L);
             if (forecastLearning.processedThroughMin != before) {
                 getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                         .putString("prevision_aprendizaje_"
                                         + station,
                                 forecastLearning.encode())
-                        .apply();
+                        .commit();
             }
         }
         ForecastModel.SeriesData data = forecastSeries(true);
@@ -5597,9 +6589,19 @@ public class MainActivity extends Activity implements BleManager.Listener {
         forecastIcon.setForecast(out.icon);
         forecastPhrase.setText(out.phrase);
         forecastSub.setText(out.subphrase);
+        long ageMin = Math.max(in.extAgeMin, in.pressureAgeMin);
         forecastConfidence.setText("Confianza " + out.confidenceLabel
-                + " · " + out.confidence + " %");
-        updateIceAlert(in.extTemp, out.dew);
+                + " · " + out.confidence + " %"
+                + (ageMin > 30 ? " · datos de hace " + ageMin + " min"
+                        : ageMin < 0 ? " · sin datos recientes" : ""));
+        // Hielo solo con Exterior reciente de verdad (v4.6).
+        StationState.Slot extSlot = state.slots[exteriorChannel()];
+        boolean extRecent = ble.isConnected()
+                && state.sensorRecent(exteriorChannel(),
+                        System.currentTimeMillis());
+        updateIceAlert(extRecent ? extSlot.temp : Double.NaN,
+                extRecent ? ForecastModel.dewPoint(extSlot.temp,
+                        extSlot.hum) : Double.NaN);
         for (int i = 0; i < forecastReasons.length; i++) {
             forecastReasons[i].setText(i < out.reasons.size()
                     ? out.reasons.get(i) : "");
@@ -5611,13 +6613,14 @@ public class MainActivity extends Activity implements BleManager.Listener {
 
     /** Alerta de hielo: banda parpadeante solo con condiciones. */
     private void updateIceAlert(double extTemp, double dew) {
+        boolean was = iceAlertOn;
         iceAlertOn = IceAlert.active(iceAlertOn, extTemp, dew);
         if (!iceAlertOn) {
             stopIceBlink();
             iceAlertBanner.setVisibility(View.GONE);
             return;
         }
-        iceAlertReason.setText(IceAlert.reason(extTemp, dew));
+        iceAlertReason.setText(IceAlert.reason(was, extTemp, dew));
         iceAlertBanner.setVisibility(View.VISIBLE);
         startIceBlink();
     }
@@ -5656,14 +6659,25 @@ public class MainActivity extends Activity implements BleManager.Listener {
     private void fitForecastLine(final TextView tv,
                                  final float baseSp,
                                  final float minSp) {
+        fitForecastLine(tv, baseSp, minSp, 0);
+    }
+
+    private void fitForecastLine(final TextView tv,
+                                 final float baseSp,
+                                 final float minSp,
+                                 final int attempt) {
         if (tv == null || tv.getText() == null
                 || tv.getText().length() == 0) return;
+        // M6: En vivo oculto no repostea en bucle; al volver a la
+        // pestaña refreshLive vuelve a ajustar. Maximo 3 posts.
+        if (currentTab != 0 || destroyed) return;
         int available = tv.getWidth() - tv.getPaddingLeft()
                 - tv.getPaddingRight();
         if (available <= 0) {
+            if (attempt >= 3) return;
             tv.post(new Runnable() {
                 public void run() {
-                    fitForecastLine(tv, baseSp, minSp);
+                    fitForecastLine(tv, baseSp, minSp, attempt + 1);
                 }
             });
             return;
@@ -5685,12 +6699,35 @@ public class MainActivity extends Activity implements BleManager.Listener {
     }
 
     private void refreshLive() {
+        if (archiveWorkActive) return; // no esperar el cerrojo
         // v3.17: previsión calculada, no el código de la estación
         updateForecastCard();
 
-        // Grafica de presion 24 h desde el archivo (azul aciano)
-        Archive.Series ps = archive.view(viewerStation, Archive.SERIES_PRESSURE);
-        pressureSpark.setData(ps.tMin, pressureValues(ps, false), ps.n);
+        // Grafica de presion 24 h (azul aciano), ventana cacheada:
+        // nada O(archivo) por refresco (L3).
+        String sKey = archive.currentStation() + "|"
+                + Archive.dataGeneration() + "|"
+                + (System.currentTimeMillis() / 3600000L);
+        if (!sKey.equals(sparkKey)) {
+            sparkKey = sKey;
+            Archive.Series ps = archive.view(
+                    archive.currentStation(),
+                    Archive.SERIES_PRESSURE);
+            long startMin = System.currentTimeMillis() / 60000L
+                    - 1440;
+            int from = java.util.Arrays.binarySearch(ps.tMin, 0,
+                    ps.n, startMin);
+            if (from < 0) from = -from - 1;
+            sparkN = Math.max(0, ps.n - from);
+            sparkT = new long[Math.max(1, sparkN)];
+            sparkV = new float[Math.max(1, sparkN)];
+            for (int i = 0; i < sparkN; i++) {
+                sparkT[i] = ps.tMin[from + i];
+                sparkV[i] = ps.a[from + i] == Archive.NO_PRESSURE
+                        ? Float.NaN : ps.a[from + i] / 10f;
+            }
+        }
+        pressureSpark.setData(sparkT, sparkV, sparkN);
 
         liveBox.removeAllViews();
         boolean any = false;
@@ -5721,8 +6758,19 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 public void onClick(View v) { renameSensor(chIdx); }
             });
             head.addView(edit);
-            // Bateria del sensor: aviso rojo si esta baja
-            if (i >= 1 && i <= 10 && state.deviceInfoAt > 0 && registered) {
+            boolean stale = !ble.isConnected()
+                    || !state.sensorRecent(i,
+                            System.currentTimeMillis());
+            if (stale && s.hasData()) {
+                TextView age = text("Sin datos recientes · "
+                        + ageText(s.updatedAt), 13, true);
+                age.setTextColor(Color.rgb(255, 183, 77));
+                head.addView(age);
+            }
+            // Bateria del sensor: aviso rojo si esta baja y reciente
+            if (i >= 1 && i <= 10 && state.deviceInfoAt > 0
+                    && System.currentTimeMillis() - state.deviceInfoAt
+                            <= 30 * 60000L && registered) {
                 IconView batt = new IconView(this, IconView.BATTERY, 24);
                 batt.setBattery(-1, state.sensorBatteryLow(i));
                 LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
@@ -5754,7 +6802,12 @@ public class MainActivity extends Activity implements BleManager.Listener {
             values.addView(humRow);
             card.addView(values);
             StringBuilder extra = new StringBuilder();
+            if (stale && s.hasData()) {
+                extra.append("Valores de ").append(ageText(s.updatedAt))
+                        .append(", no actuales.");
+            }
             if (!Float.isNaN(s.tMin) || !Float.isNaN(s.tMax)) {
+                if (extra.length() > 0) extra.append("\n");
                 extra.append("Temp mín/máx: ").append(fmt(s.tMin, "°C"))
                         .append(" / ").append(fmt(s.tMax, "°C"));
             }
@@ -5816,6 +6869,13 @@ public class MainActivity extends Activity implements BleManager.Listener {
             refreshBatteryBanner();
             return;
         }
+        if (pendingForeignAddr != null) {
+            setHistoryStatus("Primero decide si esta estación "
+                    + "ajena es la tuya; no se descarga nada "
+                    + "mientras tanto.", true);
+            refreshBatteryBanner();
+            return;
+        }
         handler.removeCallbacks(autoDisconnect);
         int selection = historySelection;
         if (!ble.isConnected()) {
@@ -5837,6 +6897,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 return;
             }
             pendingManualHistory = true;
+            pendingManualSinceMs = System.currentTimeMillis();
             pendingManualSelection = selection;
             userDisconnected = false;
             handler.removeCallbacks(pendingManualTimeout);
@@ -5890,6 +6951,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
             // manual queda pendiente y la descarga de la excepcion
             // la satisface sin duplicar.
             pendingManualHistory = true;
+            pendingManualSinceMs = System.currentTimeMillis();
             pendingManualSelection = selection;
             handler.removeCallbacks(pendingManualTimeout);
             handler.postDelayed(pendingManualTimeout, 90000);
@@ -5908,6 +6970,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
             // Esperar decision de hora/ajuste diario y datos de
             // sensores; startAutoSync arrancara esta unica cola.
             pendingManualHistory = true;
+            pendingManualSinceMs = System.currentTimeMillis();
             pendingManualSelection = selection;
             handler.removeCallbacks(pendingManualTimeout);
             handler.postDelayed(pendingManualTimeout, 90000);
@@ -5928,12 +6991,19 @@ public class MainActivity extends Activity implements BleManager.Listener {
             channels.add(selection);
         }
         startDownloadQueue(channels,
-                DailyHistoryPolicy.ORIGIN_MANUAL);
+                DailyHistoryPolicy.ORIGIN_MANUAL,
+                selection == HistoryUi.ALL
+                        && state.deviceInfoAt > 0);
     }
 
     /** Pide el histórico del canal en curso. false si no se pudo. */
     private boolean startHistoryInternal(boolean auto) {
         if (!ble.isConnected() || historyActive) return false;
+        if (Protocol.historyDataTypeTh(historyChannel) < 0) {
+            onLog("Canal sin historico en la estacion: "
+                    + historyChannel);
+            return false;
+        }
         historyIsAuto = auto;
         assembler = new History.Assembler(
                 Protocol.historyDataTypeTh(historyChannel),
@@ -5973,16 +7043,13 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 + historyAttempt + " de "
                 + HistoryDownloadLogic.MAX_ATTEMPTS + ", "
                 + completenessText() + ")...");
+        historyWriteProven = false;
         if (!ble.requestHistory(dataType)) {
             return false;
         }
-        handler.removeCallbacks(historyTimeout);
-        handler.postDelayed(historyTimeout, 75000);
-        handler.removeCallbacks(historyIdle);
-        // 15 s para la primera trama; despues, 12 s de silencio.
-        // Con distancia las tramas pueden espaciarse: cerrar a los
-        // 8 s y darlo por bueno era el fallo de la captura.
-        handler.postDelayed(historyIdle, 15000);
+        // v4.6: temporizadores desde la escritura probada
+        // (onHistoryWriteDone), no desde la peticion: la espera
+        // CCCD de 2 s no come el tiempo de rafaga.
         return true;
     }
 
@@ -6004,7 +7071,20 @@ public class MainActivity extends Activity implements BleManager.Listener {
             return;
         }
         if (!requestMissingHistory(true)) {
-            finishHistory("no se pudo volver a pedir");
+            if ((!ble.isServicesReady() || ble.isSyncInProgress()
+                    || ble.isIdentityBlocked())
+                    && HistoryDownloadLogic.unprovenRetryAllowed(
+                            unprovenRetries)) {
+                // Sin escribir no se quema el intento, pero el
+                // reintento sin escritura probada esta acotado (B1).
+                unprovenRetries++;
+                historyRetrying = true;
+                handler.postDelayed(historyRetry, 3000);
+                return;
+            }
+            finishHistory("no se pudo volver a pedir tras "
+                    + unprovenRetries
+                    + " reintentos sin escritura probada");
         }
     }
 
@@ -6035,6 +7115,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
             return;
         }
         if (!historyActive || assembler == null) {
+            if (queueDiagnostics.length() > 200000) return;
             queueDiagnostics.append("Trama histórico fuera de descarga len=")
                     .append(data == null ? 0 : data.length)
                     .append(" hex=").append(Protocol.hex(data))
@@ -6064,14 +7145,14 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 .append(" hex=").append(Protocol.hex(data))
                 .append("\n");
         if (kind == null) return;
-        // Cualquier trama de historico demuestra que la estacion
-        // sigue enviando: no cerrar por inactividad todavia.
-        handler.removeCallbacks(historyIdle);
-        handler.postDelayed(historyIdle, 12000);
         if ("ignored".equals(kind) || "duplicate".equals(kind)
                 || "invalid".equals(kind)) {
+            // v4.6: tramas invalidas/duplicadas no rearman el idle
+            // eternamente; solo tramas nuevas validas.
             return;
         }
+        handler.removeCallbacks(historyIdle);
+        handler.postDelayed(historyIdle, 12000);
         if (historyRetrying) {
             // Llego tarde durante la espera de reintento y puede
             // completar: cancelar el reintento si ya esta todo.
@@ -6097,14 +7178,24 @@ public class MainActivity extends Activity implements BleManager.Listener {
             updateHistoryProgress(HistoryUi.PHASE_PRESSURE,
                     assembler.receivedPressureCount());
             historyRequestAtMs = System.currentTimeMillis();
+            historyWriteProven = false;
             if (!ble.requestHistory(Protocol.HISTORY_DATA_TYPE_PRESSURE)) {
-                finishHistory("no se pudo pedir la presión");
+                if ((!ble.isServicesReady()
+                        || ble.isSyncInProgress()
+                        || ble.isIdentityBlocked())
+                        && HistoryDownloadLogic
+                                .unprovenRetryAllowed(
+                                        unprovenRetries)) {
+                    unprovenRetries++;
+                    historyRetrying = true;
+                    handler.postDelayed(historyRetry, 3000);
+                    return;
+                }
+                finishHistory("no se pudo pedir la presión tras "
+                        + unprovenRetries
+                        + " reintentos sin escritura probada");
                 return;
             }
-            handler.removeCallbacks(historyTimeout);
-            handler.postDelayed(historyTimeout, 75000);
-            handler.removeCallbacks(historyIdle);
-            handler.postDelayed(historyIdle, 15000);
         } else if (assembler.complete(state.firmware)) {
             finishHistory("completo");
         }
@@ -6121,8 +7212,13 @@ public class MainActivity extends Activity implements BleManager.Listener {
         // Exterior, Dormitorio y presion. Ahora se reintenta el
         // mismo canal conservando lo recibido.
         if (!complete && HistoryDownloadLogic.shouldRetry(false,
-                historyAttempt, ble.isConnected())) {
-            historyAttempt++;
+                historyAttempt, ble.isConnected())
+                && (historyWriteProven
+                        || HistoryDownloadLogic
+                                .unprovenRetryAllowed(
+                                        unprovenRetries))) {
+            if (historyWriteProven) historyAttempt++;
+            else unprovenRetries++;
             historyRetrying = true;
             handler.removeCallbacks(historyTimeout);
             handler.removeCallbacks(historyIdle);
@@ -6205,9 +7301,28 @@ public class MainActivity extends Activity implements BleManager.Listener {
      */
     /** Devuelve true solo si todo lo recibido quedo guardado. */
     private boolean mergeAssembler(String why, boolean complete) {
+        if (pendingForeignAddr != null || ble.isIdentityBlocked()) {
+            // B2: revalidar identidad antes de fusionar; lo de
+            // una ajena nunca entra en el archivo de la conocida.
+            onLog("Histórico NO fusionado: identidad de la "
+                    + "estación pendiente de decisión");
+            queueDiagnostics.append(channelName(historyChannel))
+                    .append(": no fusionado, identidad pendiente\n");
+            return false;
+        }
+        // v4.6: ancla por canal/parte segun la epoca recibida
+        // (primera trama valida de esa sequence), no la de la
+        // cola: cruzar la hora no desplaza -1 h las muestras.
         long downloadedAt = System.currentTimeMillis();
-        long[] allT = Archive.historyEpochMinutes(downloadedAt,
+        long thAnchor = assembler.thAnchorMs > 0
+                ? assembler.thAnchorMs : downloadedAt;
+        long pressureAnchor = assembler.pressureAnchorMs > 0
+                ? assembler.pressureAnchorMs : thAnchor;
+        long[] allT = Archive.historyEpochMinutes(thAnchor,
                 java.time.ZoneId.systemDefault(), History.HOURS);
+        long[] pressureT = Archive.historyEpochMinutes(
+                pressureAnchor, java.time.ZoneId.systemDefault(),
+                History.HOURS);
         long cutoff = historyCutoffMinute();
         java.util.List<Long> keepT = new ArrayList<Long>();
         java.util.List<Integer> keepIdx = new ArrayList<Integer>();
@@ -6216,10 +7331,20 @@ public class MainActivity extends Activity implements BleManager.Listener {
             if (HistoryGuard.historyPositionAllowed(allT[i], cutoff)) {
                 keepT.add(allT[i]);
                 keepIdx.add(i);
-            } else if (assembler.receivedTh[i]
-                    || assembler.receivedPressure[i]) {
-                // Solo cuentan las horas recibidas y descartadas,
-                // no las 168 posiciones del anillo.
+            } else if (assembler.receivedTh[i]) {
+                cutoffDiscarded++;
+            }
+        }
+        // Presion con su propia ancla/corte.
+        java.util.List<Long> keepPressureT = new ArrayList<Long>();
+        java.util.List<Integer> keepPressureIdx =
+                new ArrayList<Integer>();
+        for (int i = 0; i < History.HOURS; i++) {
+            if (HistoryGuard.historyPositionAllowed(
+                    pressureT[i], cutoff)) {
+                keepPressureT.add(pressureT[i]);
+                keepPressureIdx.add(i);
+            } else if (assembler.receivedPressure[i]) {
                 cutoffDiscarded++;
             }
         }
@@ -6240,6 +7365,12 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 : archive.mergeWithReport(
                         historyChannel, t, a, b, true, false);
         boolean saved = res.written;
+        if (saved) {
+            for (int j = 0; j < n; j++) {
+                mergedThisConnection.add(new long[]{
+                        historyChannel, t[j], a[j], b[j]});
+            }
+        }
         int conflicts = res.conflicts;
         int completed = res.completed;
         int newSamples = res.added;
@@ -6271,20 +7402,30 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 .append(" · T/H seq/start: ")
                 .append(assembler.thSequencesText());
         if (historyChannel == 0 && assembler.framesPressure > 0) {
-            int[] pa = new int[n];
-            int[] pb = new int[n];
-            for (int j = 0; j < n; j++) {
-                int i = keepIdx.get(j);
+            int pn = keepPressureT.size();
+            long[] pt = new long[pn];
+            int[] pa = new int[pn];
+            int[] pb = new int[pn];
+            for (int j = 0; j < pn; j++) {
+                int i = keepPressureIdx.get(j);
+                pt[j] = keepPressureT.get(j);
                 pa[j] = Float.isNaN(assembler.pressure[i])
                         ? Archive.NO_PRESSURE
                         : Math.round(assembler.pressure[i] * 10);
                 pb[j] = 65535;
             }
-            Archive.MergeResult pRes = n == 0
+            Archive.MergeResult pRes = pn == 0
                     ? new Archive.MergeResult()
                     : archive.mergeWithReport(
-                            Archive.SERIES_PRESSURE, t, pa, pb, true,
+                            Archive.SERIES_PRESSURE, pt, pa, pb, true,
                             false);
+            if (pRes.written) {
+                for (int j = 0; j < pn; j++) {
+                    mergedThisConnection.add(new long[]{
+                            Archive.SERIES_PRESSURE, pt[j], pa[j],
+                            pb[j]});
+                }
+            }
             saved = saved && pRes.written;
             conflicts += pRes.conflicts;
             completed += pRes.completed;
@@ -6298,7 +7439,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
                     .append(", completadas ").append(pRes.completed)
                     .append(", conflictos ").append(pRes.conflicts)
                     .append(", rango recibido ")
-                    .append(rangeText(allT,
+                    .append(rangeText(pressureT,
                             assembler.firstReceivedPressure(),
                             assembler.lastReceivedPressure()))
                     .append(", presión seq/start ")
@@ -6443,17 +7584,12 @@ public class MainActivity extends Activity implements BleManager.Listener {
             if (!corrected) {
                 v[i] = s.a[i] == Archive.NO_PRESSURE ? Float.NaN : s.a[i] / 10f;
             } else {
-                // Bits crudos de la corregida, interpretacion LE; solo si
-                // el resultado es plausible como presion.
-                float c = ((short) s.b[i]) / 10f;
-                if (s.b[i] != 65535 && c >= 800 && c <= 1100) {
-                    v[i] = c;
-                } else if (s.a[i] != Archive.NO_PRESSURE) {
-                    // La estacion no corrige: calculada por la app si hay altitud
-                    v[i] = seaLevel(s.a[i] / 10f, Float.NaN);
-                } else {
-                    v[i] = Float.NaN;
-                }
+                // v4.6: nivel del mar SIEMPRE calculado por la app
+                // desde casa+altitud, mismo criterio que en vivo.
+                // La corregida cruda de la estacion se descarta
+                // para tendencia/grafica (mezclarla creaba saltos).
+                v[i] = s.a[i] == Archive.NO_PRESSURE ? Float.NaN
+                        : seaLevel(s.a[i] / 10f, Float.NaN);
             }
         }
         return v;
@@ -6465,44 +7601,75 @@ public class MainActivity extends Activity implements BleManager.Listener {
             File f = new File(getFilesDir(), "historico_canal" + ch + ".csv");
             if (!f.exists()) continue;
             History.Data d = History.load(this, ch);
-            if (d != null && d.downloadedAt > 0) {
-                long[] t = Archive.historyEpochMinutes(d.downloadedAt,
-                        java.time.ZoneId.systemDefault(), History.HOURS);
-                int[] a = new int[History.HOURS];
-                int[] b = new int[History.HOURS];
-                for (int i = 0; i < History.HOURS; i++) {
-                    a[i] = d.temp == null || Float.isNaN(d.temp[i]) ? Archive.NO_TEMP
-                            : Math.round(d.temp[i] * 10);
-                    b[i] = d.hum == null || Float.isNaN(d.hum[i]) ? Archive.NO_HUM
-                            : Math.round(d.hum[i]);
-                }
-                boolean saved = archive.mergeWithReport(
-                        ch, t, a, b, true, false).written;
-                if (ch == 0 && d.pressure != null) {
-                    int[] pa = new int[History.HOURS];
-                    int[] pb = new int[History.HOURS];
-                    for (int i = 0; i < History.HOURS; i++) {
-                        pa[i] = Float.isNaN(d.pressure[i]) ? Archive.NO_PRESSURE
-                                : Math.round(d.pressure[i] * 10);
-                        pb[i] = 65535;
-                    }
-                    saved = archive.mergeWithReport(
-                            Archive.SERIES_PRESSURE, t, pa, pb, true,
-                            false).written && saved;
-                }
-                if (saved) {
-                    onLog("Migrado al archivo el histórico v1.0 de "
-                            + channelName(ch));
-                    f.delete();
-                } else {
-                    // v4.3: sin verificar el guardado no se borra el
-                    // CSV original, puede ser la unica copia.
-                    onLog("Migración v1.0 de " + channelName(ch)
-                            + " no guardada; CSV original conservado");
-                }
-            } else {
+            if (d == null || d.downloadedAt <= 0) {
                 onLog("CSV v1.0 de " + channelName(ch)
                         + " no legible; fichero conservado sin borrar");
+                continue;
+            }
+            long[] t = Archive.historyEpochMinutes(d.downloadedAt,
+                    java.time.ZoneId.systemDefault(), History.HOURS);
+            int[] a = new int[History.HOURS];
+            int[] b = new int[History.HOURS];
+            for (int i = 0; i < History.HOURS; i++) {
+                a[i] = d.temp == null || Float.isNaN(d.temp[i])
+                        ? Archive.NO_TEMP
+                        : Math.round(d.temp[i] * 10);
+                b[i] = d.hum == null || Float.isNaN(d.hum[i])
+                        ? Archive.NO_HUM
+                        : Math.round(d.hum[i]);
+            }
+            Archive.MergeResult r = archive.mergeWithReport(
+                    ch, t, a, b, true, false);
+            boolean saved = r.written;
+            int conflicts = r.conflicts;
+            if (ch == 0 && d.pressure != null) {
+                int[] pa = new int[History.HOURS];
+                int[] pb = new int[History.HOURS];
+                for (int i = 0; i < History.HOURS; i++) {
+                    pa[i] = Float.isNaN(d.pressure[i])
+                            ? Archive.NO_PRESSURE
+                            : Math.round(d.pressure[i] * 10);
+                    pb[i] = 65535;
+                }
+                Archive.MergeResult pr = archive.mergeWithReport(
+                        Archive.SERIES_PRESSURE, t, pa, pb, true,
+                        false);
+                saved = pr.written && saved;
+                conflicts += pr.conflicts;
+            }
+            // v4.7 (A5): el original solo se borra si todo parseo,
+            // no hubo conflictos ni duplicados contradictorios y
+            // cada valor real del CSV verifica en el archivo.
+            boolean valuesOk = saved && conflicts == 0
+                    && d.parseProblems == 0
+                    && d.duplicateConflicts == 0;
+            if (valuesOk) {
+                Archive.Series cur = archive.view(
+                        archive.currentStation(), ch);
+                for (int i = 0; i < History.HOURS && valuesOk; i++) {
+                    if (a[i] == Archive.NO_TEMP
+                            && b[i] == Archive.NO_HUM) continue;
+                    int at = java.util.Arrays.binarySearch(
+                            cur.tMin, 0, cur.n, t[i]);
+                    if (at < 0
+                            || (a[i] != Archive.NO_TEMP
+                                    && cur.a[at] != a[i])
+                            || (b[i] != Archive.NO_HUM
+                                    && cur.b[at] != b[i])) {
+                        valuesOk = false;
+                    }
+                }
+            }
+            if (valuesOk && f.delete()) {
+                onLog("Migrado al archivo el histórico v1.0 de "
+                        + channelName(ch) + " y verificado");
+            } else {
+                onLog("Migración v1.0 de " + channelName(ch)
+                        + " conservando el CSV original (guardado="
+                        + saved + ", conflictos=" + conflicts
+                        + ", no parseables=" + d.parseProblems
+                        + ", duplicados en conflicto="
+                        + d.duplicateConflicts + ")");
             }
         }
     }
@@ -6524,7 +7691,17 @@ public class MainActivity extends Activity implements BleManager.Listener {
     }
 
     private void refreshDiag() {
-        if (diagView == null) return;
+        if (diagView == null || destroyed) return;
+        if (archiveWorkActive) {
+            // v4.7 (M5): no anteponer en cada refresco (crecia
+            // sin limite); texto fijo acotado.
+            String cur = diagView.getText().toString();
+            if (!cur.startsWith("Trabajo de archivo en curso")) {
+                diagView.setText("Trabajo de archivo en curso…\n"
+                        + HistoryUi.capText(cur, 4000));
+            }
+            return;
+        }
         StringBuilder sb = new StringBuilder();
         sb.append("Histórico automático diario: intento ")
                 .append(dailyHistoryAttemptDate(
@@ -6543,7 +7720,8 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 .append(pendingManualHistory ? "sí" : "no")
                 .append("\n");
         sb.append("Última descarga de histórico (detalle):\n");
-        sb.append(lastDownloadDetail != null ? lastDownloadDetail
+        sb.append(lastDownloadDetail != null
+                ? HistoryUi.capText(lastDownloadDetail, 20000)
                 : "(todavía ninguna con detalle; se descargará en la "
                         + "primera conexión del día o con el botón)\n");
         sb.append("RSSI en conexión: ").append(ble.rssiText())
@@ -6568,7 +7746,12 @@ public class MainActivity extends Activity implements BleManager.Listener {
         java.util.List<String> integrity = archive.integrityReport();
         if (!integrity.isEmpty()) {
             sb.append("Integridad del archivo:\n");
-            for (String line : integrity) sb.append("  ").append(line).append('\n');
+            int from = Math.max(0, integrity.size() - 50);
+            for (int i = from; i < integrity.size(); i++) {
+                sb.append("  ")
+                        .append(HistoryUi.capText(integrity.get(i),
+                                2000)).append('\n');
+            }
         }
         if (archive.lastWriteError() != null) {
             sb.append("Último error de escritura: ")
@@ -6580,6 +7763,6 @@ public class MainActivity extends Activity implements BleManager.Listener {
         for (String f : rawFrames) sb.append(f).append('\n');
         sb.append("\nRegistro:\n");
         for (String l : logLines) sb.append(l).append('\n');
-        diagView.setText(sb.toString());
+        diagView.setText(HistoryUi.capText(sb.toString(), 60000));
     }
 }

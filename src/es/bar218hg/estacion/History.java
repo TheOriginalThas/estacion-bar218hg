@@ -23,6 +23,11 @@ public class History {
         public float[] hum;
         public float[] pressure;         // puede ser null
         public int framesTh, framesPressure;
+        // v4.7 (A5): informe de parseo estricto del CSV v1. Con
+        // problemas/conflictos el original NO se borra al migrar.
+        public int parseProblems = 0;
+        public int duplicateConflicts = 0;
+        public int rowsSeen = 0;
     }
 
     /**
@@ -43,7 +48,7 @@ public class History {
      * marco como duplicadas todas las tramas con la misma
      * sequence_number, asi que solo entraba 1 de 34 por canal (la
      * ultima, 5 h) y 1 de 21 de presion (8 h): exactamente el
-     * hueco comun y los 23 datos nuevos de el usuario. La identidad de
+     * hueco comun y los 23 datos nuevos del usuario. La identidad de
      * una trama es su start_hour dentro de la misma sequence.
      */
     public static class Assembler {
@@ -58,6 +63,35 @@ public class History {
         public int framesEpochMismatch = 0; // sequence distinta en la rafaga
         public int thSequence = -1;      // sequence_number de la rafaga T/H
         public int pressureSequence = -1;
+        // v4.6: ancla temporal por parte (T/H y presion) y por
+        // epoca recibida: instante de la primera trama valida de
+        // esa sequence. Cruzar la hora no desplaza -1 h las
+        // muestras ni las da por completas con la ancla de la cola.
+        public long thAnchorMs = 0;
+        public long pressureAnchorMs = 0;
+        // v4.7 (B4): instante de ESCRITURA del comando que pidio
+        // esta rafaga. Si la hora cruza entre escribir y la
+        // primera trama, anclar a la trama desplazaba +1 h todas
+        // las muestras; el ancla es la escritura.
+        public long thCommandAnchorMs = 0;
+        public long pressureCommandAnchorMs = 0;
+
+        public void setCommandAnchor(int dataType, long atMs) {
+            if (atMs <= 0) return;
+            if (dataType == 1) pressureCommandAnchorMs = atMs;
+            else thCommandAnchorMs = atMs;
+        }
+
+        private long thAnchorFor(long nowMs) {
+            return thCommandAnchorMs > 0
+                    ? thCommandAnchorMs : nowMs;
+        }
+
+        private long pressureAnchorFor(long nowMs) {
+            return pressureCommandAnchorMs > 0
+                    ? pressureCommandAnchorMs : nowMs;
+        }
+        public int framesRestarted = 0; // epoca nueva tras cruzar hora
         // v3.11: cobertura real por posicion. Una posicion recibida
         // con centinela cuenta como recibida (la estacion contesto),
         // aunque no traiga temperatura/humedad/presion validas. Asi
@@ -201,6 +235,10 @@ public class History {
          * de OTRO canal (data_type distinto del pedido): no entra.
          */
         public String onFrame(byte[] b) {
+            return onFrame(b, System.currentTimeMillis());
+        }
+
+        public String onFrame(byte[] b, long nowMs) {
             if (b == null || b.length == 0) return null;
             int dataType = b[0] & 0xFF;
             if (b.length == 18) {
@@ -208,7 +246,7 @@ public class History {
                     framesIgnored++;
                     return "ignored";
                 }
-                int r = onTh(b);
+                int r = onTh(b, nowMs);
                 return r == 1 ? "th" : r == 2 ? "duplicate" : "invalid";
             }
             if (b.length == 19) {
@@ -216,11 +254,37 @@ public class History {
                     framesIgnored++;
                     return "ignored";
                 }
-                int r = onPressure(b);
+                int r = onPressure(b, nowMs);
                 return r == 1 ? "pressure"
                         : r == 2 ? "duplicate" : "invalid";
             }
             return null;
+        }
+
+        private static boolean crossedHour(long anchorMs, long nowMs) {
+            return anchorMs > 0
+                    && nowMs / 3600000L > anchorMs / 3600000L;
+        }
+
+        private void resetTh(int sequence, long nowMs) {
+            java.util.Arrays.fill(temp, Float.NaN);
+            java.util.Arrays.fill(hum, Float.NaN);
+            java.util.Arrays.fill(receivedTh, false);
+            java.util.Arrays.fill(seenThStart, false);
+            framesTh = 0;
+            thSequence = sequence;
+            thAnchorMs = nowMs; // epoca nueva: ventana de ahora
+            framesRestarted++;
+        }
+
+        private void resetPressure(int sequence, long nowMs) {
+            java.util.Arrays.fill(pressure, Float.NaN);
+            java.util.Arrays.fill(receivedPressure, false);
+            java.util.Arrays.fill(seenPressureStart, false);
+            framesPressure = 0;
+            pressureSequence = sequence;
+            pressureAnchorMs = nowMs; // epoca nueva
+            framesRestarted++;
         }
 
         private int index(int sequence, int startHour, int k) {
@@ -230,21 +294,38 @@ public class History {
         }
 
         /** 1 = nueva, 2 = duplicada, 0 = invalida. */
-        private int onTh(byte[] b) {
+        private int onTh(byte[] b, long nowMs) {
             int startHour = b[1] & 0xFF;
             int sequence = b[17] & 0xFF;
             if (sequence == 0) { framesInvalid++; return 0; }
-            if (thSequence < 0) thSequence = sequence;
-            else if (sequence != thSequence) {
-                // Cambio de hora a mitad de rafaga: la original
-                // reinicia el buffer. No mezclar dos anclajes.
-                framesEpochMismatch++;
-                return 0;
+            if (thSequence < 0) {
+                thSequence = sequence;
+                thAnchorMs = thAnchorFor(nowMs);
+            } else if (sequence != thSequence) {
+                if (framesTh == 0) {
+                    thSequence = sequence;
+                    thAnchorMs = thAnchorFor(nowMs);
+                    java.util.Arrays.fill(seenThStart, false);
+                } else if (crossedHour(thAnchorMs, nowMs)) {
+                    // v4.6: epoca nueva tras cruzar la hora: el
+                    // acumulador anterior es de otra ventana; se
+                    // reinicia esta parte en vez de envenenar los
+                    // reintentos o mezclar horas desplazadas.
+                    resetTh(sequence, nowMs);
+                } else {
+                    framesEpochMismatch++;
+                    return 0;
+                }
             }
             if (seenThStart[startHour]) {
                 framesDuplicate++;
                 return 2;
             }
+            boolean anyValid = false;
+            for (int k = 0; k < 5; k++) {
+                if (index(sequence, startHour, k) >= 0) anyValid = true;
+            }
+            if (!anyValid) { framesInvalid++; return 0; }
             seenThStart[startHour] = true;
             framesTh++;
             for (int k = 0; k < 5; k++) {
@@ -262,19 +343,34 @@ public class History {
         }
 
         /** 1 = nueva, 2 = duplicada, 0 = invalida. */
-        private int onPressure(byte[] b) {
+        private int onPressure(byte[] b, long nowMs) {
             int startHour = b[1] & 0xFF;
             int sequence = b[18] & 0xFF;
             if (sequence == 0) { framesInvalid++; return 0; }
-            if (pressureSequence < 0) pressureSequence = sequence;
-            else if (sequence != pressureSequence) {
-                framesEpochMismatch++;
-                return 0;
+            if (pressureSequence < 0) {
+                pressureSequence = sequence;
+                pressureAnchorMs = pressureAnchorFor(nowMs);
+            } else if (sequence != pressureSequence) {
+                if (framesPressure == 0) {
+                    pressureSequence = sequence;
+                    pressureAnchorMs = pressureAnchorFor(nowMs);
+                    java.util.Arrays.fill(seenPressureStart, false);
+                } else if (crossedHour(pressureAnchorMs, nowMs)) {
+                    resetPressure(sequence, nowMs);
+                } else {
+                    framesEpochMismatch++;
+                    return 0;
+                }
             }
             if (seenPressureStart[startHour]) {
                 framesDuplicate++;
                 return 2;
             }
+            boolean anyValidP = false;
+            for (int k = 0; k < 8; k++) {
+                if (index(sequence, startHour, k) >= 0) anyValidP = true;
+            }
+            if (!anyValidP) { framesInvalid++; return 0; }
             seenPressureStart[startHour] = true;
             framesPressure++;
             for (int k = 0; k < 8; k++) {
@@ -313,7 +409,9 @@ public class History {
 
     public static void save(Context ctx, Data d) {
         try {
-            FileOutputStream fos = new FileOutputStream(fileFor(ctx, d.channel));
+            File tmp = new File(ctx.getFilesDir(),
+                    "historico_canal" + d.channel + ".csv.tmp");
+            FileOutputStream fos = new FileOutputStream(tmp);
             OutputStreamWriter w = new OutputStreamWriter(fos, "UTF-8");
             w.write("# canal=" + d.channel + " descargado=" + d.downloadedAt
                     + " tramasTH=" + d.framesTh + " tramasPresion=" + d.framesPressure + "\n");
@@ -322,7 +420,11 @@ public class History {
                 w.write(i + "," + fmt(d.temp, i) + "," + fmt(d.hum, i) + ","
                         + fmt(d.pressure, i) + "\n");
             }
+            w.flush();
+            fos.getFD().sync();
             w.close();
+            // Si no renombra, el temporal se conserva (v4.6).
+            tmp.renameTo(fileFor(ctx, d.channel));
         } catch (Exception ignored) {
         }
     }
@@ -333,8 +435,16 @@ public class History {
     }
 
     public static Data load(Context ctx, int channel) {
-        File f = fileFor(ctx, channel);
-        if (!f.exists()) return null;
+        return loadFile(fileFor(ctx, channel), channel);
+    }
+
+    /**
+     * Lee el CSV v1 contando lo no parseable (v4.7): antes una
+     * linea corrupta se saltaba en silencio y la migracion borraba
+     * el original perdiendo esa parte para siempre.
+     */
+    public static Data loadFile(File f, int channel) {
+        if (f == null || !f.exists()) return null;
         try {
             BufferedReader r = new BufferedReader(
                     new InputStreamReader(new FileInputStream(f), "UTF-8"));
@@ -343,29 +453,77 @@ public class History {
             d.temp = Assembler.filled();
             d.hum = Assembler.filled();
             d.pressure = Assembler.filled();
+            boolean[] seenPos = new boolean[HOURS];
             String line;
-            while ((line = r.readLine()) != null) {
-                if (line.startsWith("#")) {
-                    for (String part : line.split(" ")) {
-                        if (part.startsWith("descargado=")) {
-                            d.downloadedAt = Long.parseLong(part.substring(11));
+            try {
+                while ((line = r.readLine()) != null) {
+                    String t = line.trim();
+                    if (t.length() == 0) continue;
+                    if (t.startsWith("#")) {
+                        for (String part : t.split(" ")) {
+                            if (part.startsWith("descargado=")) {
+                                try {
+                                    d.downloadedAt = Long.parseLong(
+                                            part.substring(11));
+                                } catch (Exception bad) {
+                                    d.parseProblems++;
+                                }
+                            }
                         }
+                        continue;
                     }
-                    continue;
+                    if (t.startsWith("pos")) continue;
+                    d.rowsSeen++;
+                    String[] c = t.split(",", -1);
+                    if (c.length < 4) { d.parseProblems++; continue; }
+                    int i;
+                    try {
+                        i = Integer.parseInt(c[0].trim());
+                    } catch (Exception bad) {
+                        d.parseProblems++;
+                        continue;
+                    }
+                    if (i < 0 || i >= HOURS) {
+                        d.parseProblems++;
+                        continue;
+                    }
+                    float tv = parseStrict(c[1], d);
+                    float hv = parseStrict(c[2], d);
+                    float pv = parseStrict(c[3], d);
+                    if (seenPos[i]) {
+                        if (!sameFloat(d.temp[i], tv)
+                                || !sameFloat(d.hum[i], hv)
+                                || !sameFloat(d.pressure[i], pv)) {
+                            d.duplicateConflicts++;
+                        }
+                        continue; // primera gana, conflicto contado
+                    }
+                    seenPos[i] = true;
+                    d.temp[i] = tv;
+                    d.hum[i] = hv;
+                    d.pressure[i] = pv;
                 }
-                if (line.startsWith("pos")) continue;
-                String[] c = line.split(",", -1);
-                if (c.length < 4) continue;
-                int i = Integer.parseInt(c[0]);
-                if (i < 0 || i >= HOURS) continue;
-                d.temp[i] = parse(c[1]);
-                d.hum[i] = parse(c[2]);
-                d.pressure[i] = parse(c[3]);
+            } finally {
+                r.close();
             }
-            r.close();
+            if (d.downloadedAt <= 0) d.parseProblems++;
             return d;
         } catch (Exception e) {
             return null;
+        }
+    }
+
+    private static boolean sameFloat(float x, float y) {
+        return (Float.isNaN(x) && Float.isNaN(y)) || x == y;
+    }
+
+    private static float parseStrict(String s, Data d) {
+        if (s == null || s.trim().length() == 0) return Float.NaN;
+        try {
+            return Float.parseFloat(s.trim());
+        } catch (Exception e) {
+            d.parseProblems++;
+            return Float.NaN;
         }
     }
 

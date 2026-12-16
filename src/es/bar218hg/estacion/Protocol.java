@@ -4,7 +4,7 @@ import java.util.Calendar;
 import java.util.UUID;
 
 /** Protocolo BLE de la BAR218HG, extraido de la app original de Oregon Scientific.
- */
+ *  Protocolo BLE de la BAR218HG. */
 public final class Protocol {
     private Protocol() {}
 
@@ -29,6 +29,7 @@ public final class Protocol {
     public static final UUID BATTERY = UUID.fromString("00002a19-0000-1000-8000-00805f9b34fb");
 
     public static String shortUuid(UUID u) {
+        if (u == null) return "(sin uuid)";
         String s = u.toString();
         if (s.startsWith("0000") && s.endsWith("-0000-1000-8000-00805f9b34fb")) {
             return s.substring(4, 8);
@@ -40,6 +41,7 @@ public final class Protocol {
     }
 
     public static String knownName(UUID u) {
+        if (u == null) return "";
         if (u.equals(DEVICE_INFO)) return "device-info";
         if (u.equals(COMMAND)) return "command/historico";
         if (u.equals(LOGGER)) return "logger";
@@ -77,13 +79,17 @@ public final class Protocol {
         if (u == 0x7FFF || u == 0x7FFE || u == 0x7FFD || u == 0xFFFF) return Float.NaN;
         int s = i16le(b, off);
         if (s == -1000) return Float.NaN;
+        // v4.4: rango fisico plausible; un sensor averiado o un
+        // centinela no catalogado no debe quedar archivado como
+        // dato real permanente.
+        if (s < -600 || s > 700) return Float.NaN;
         return s / 10f;
     }
 
     /** Humedad 1 byte %, NaN si centinela. */
     public static float decodeHum(byte[] b, int off) {
         int v = b[off] & 0xFF;
-        if (v == 125 || v == 126 || v == 127 || v == 255) return Float.NaN;
+        if (v > 100) return Float.NaN; // centinelas e imposibles
         return v;
     }
 
@@ -91,6 +97,7 @@ public final class Protocol {
     public static float decodePressureLe(byte[] b, int off) {
         int s = i16le(b, off);
         if (s == -1 || s == -2 || s == -3 || s == -1000) return Float.NaN;
+        if (s < 3000 || s > 12000) return Float.NaN;
         return s / 10f;
     }
 
@@ -99,6 +106,7 @@ public final class Protocol {
     public static float decodePressureBe(byte[] b, int off) {
         int s = (short) (((b[off] & 0xFF) << 8) | (b[off + 1] & 0xFF));
         if (s == -1 || s == -2 || s == -3 || s == -1000) return Float.NaN;
+        if (s < 3000 || s > 12000) return Float.NaN;
         return s / 10f;
     }
 
@@ -117,9 +125,9 @@ public final class Protocol {
 
     /** data_type del comando de historico para T/H: interior 0, CH1-10 -> 16..25. */
     public static int historyDataTypeTh(int channel) {
-        if (channel <= 0) return 0;
+        if (channel == 0) return 0;
         if (channel >= 1 && channel <= 10) return 16 + (channel - 1);
-        return 0;
+        return -1; // v4.4: nunca aliasar un canal invalido a interior
     }
 
     public static final int HISTORY_DATA_TYPE_PRESSURE = 1;
@@ -171,6 +179,30 @@ public final class Protocol {
         int[] out = new int[n];
         System.arraycopy(tmp, 0, out, 0, n);
         return out;
+    }
+
+    /** True si la fecha/hora de la trama (bytes 1-6) coincide con
+     *  ahora dentro de la tolerancia (v4.4: verificar la hora
+     *  escrita, no solo que el resto no cambio). */
+    public static boolean settingsTimeMatchesNow(byte[] b,
+                                                 long toleranceMs) {
+        if (b == null || b.length != 20) return false;
+        int year = 2000 + (b[1] & 0xFF);
+        int month = b[2] & 0xFF, day = b[3] & 0xFF;
+        int hour = b[4] & 0xFF, min = b[5] & 0xFF, sec = b[6] & 0xFF;
+        if (month < 1 || month > 12 || day < 1 || day > 31
+                || hour > 23 || min > 59 || sec > 60) return false;
+        Calendar cal = Calendar.getInstance();
+        cal.setLenient(false);
+        try {
+            cal.set(year, month - 1, day, hour, min, sec);
+            cal.set(Calendar.MILLISECOND, 0);
+            long diff = Math.abs(cal.getTimeInMillis()
+                    - System.currentTimeMillis());
+            return diff <= toleranceMs;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /** Hex de una trama SETTINGS para texto compartible (diagnostico

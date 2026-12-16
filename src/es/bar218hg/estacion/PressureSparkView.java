@@ -29,7 +29,8 @@ public class PressureSparkView extends View {
     public void setData(long[] tMin, float[] values, int n) {
         this.tMin = tMin;
         this.values = values;
-        this.n = n;
+        this.n = Math.max(0, Math.min(n,
+                Math.min(tMin.length, values.length)));
         invalidate();
     }
 
@@ -56,8 +57,8 @@ public class PressureSparkView extends View {
         paint.setColor(Color.rgb(190, 210, 250));
         paint.setTextSize(13 * density);
         paint.setFakeBoldText(true);
-        fitText("Presión · últimas 24 h (hPa)", w);
-        c.drawText("Presión · últimas 24 h (hPa)", 0, 20 * density, paint);
+        fitText("Presión en casa · últimas 24 h (hPa)", w);
+        c.drawText("Presión en casa · últimas 24 h (hPa)", 0, 20 * density, paint);
         paint.setFakeBoldText(false);
 
         long nowMin = System.currentTimeMillis() / 60000;
@@ -67,8 +68,10 @@ public class PressureSparkView extends View {
 
         float vMin = Float.MAX_VALUE, vMax = -Float.MAX_VALUE;
         int count = 0;
-        for (int i = 0; i < n; i++) {
-            if (tMin[i] < start || Float.isNaN(values[i])) continue;
+        int from = java.util.Arrays.binarySearch(tMin, 0, n, start);
+        if (from < 0) from = -from - 1;
+        for (int i = from; i < n; i++) {
+            if (tMin[i] > nowMin || Float.isNaN(values[i])) continue;
             if (values[i] < vMin) vMin = values[i];
             if (values[i] > vMax) vMax = values[i];
             count++;
@@ -103,8 +106,10 @@ public class PressureSparkView extends View {
         // la cadencia horaria se une, una hora sin conexion corta).
         int[] idx = new int[count];
         int m = 0;
-        for (int i = 0; i < n; i++) {
-            if (tMin[i] >= start && !Float.isNaN(values[i])) idx[m++] = i;
+        for (int i = from; i < n; i++) {
+            if (tMin[i] <= nowMin && !Float.isNaN(values[i])) {
+                idx[m++] = i;
+            }
         }
         Path fill = new Path();
         Path line = new Path();

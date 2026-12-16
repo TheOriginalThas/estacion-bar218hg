@@ -69,6 +69,9 @@ public class ForecastModel {
         public double dTemp6 = Double.NaN;
         /** 0..1: cantidad/recencia de datos usados. */
         public double quality = 0;
+        /** Edad (min) del dato Exterior/presion usado; -1 sin dato. */
+        public long extAgeMin = -1;
+        public long pressureAgeMin = -1;
     }
 
     public static class Output {
@@ -94,6 +97,7 @@ public class ForecastModel {
 
     private static boolean ok(double v) { return !Double.isNaN(v); }
     private static double clamp(double v, double lo, double hi) {
+        if (Double.isNaN(v)) return 0;
         return Math.max(lo, Math.min(hi, v));
     }
     private static String fmt1(double v) {
@@ -120,13 +124,28 @@ public class ForecastModel {
             return o;
         }
 
+        // v4.6: sin tendencia real no se dice «estable»: no hay
+        // previsión fiable. Y datos viejos no son actuales.
+        if ((in.extAgeMin > 120) || (in.pressureAgeMin > 120)) {
+            o.reasons.add("Datos de hace mas de 2 h: no son actuales");
+            o.reasons.add("No se inventa una previsión");
+            return o;
+        }
+        if (!ok(in.dp6) && !ok(in.dp3)) {
+            o.reasons.add("Sin tendencia de presión suficiente");
+            o.reasons.add("No se inventa una previsión");
+            if (ok(in.homePressure)) {
+                o.reasons.add(fmt1(in.homePressure) + " hPa en casa");
+            }
+            return o;
+        }
         double p = ok(in.seaPressure) ? in.seaPressure : in.homePressure;
-        double dp6 = ok(in.dp6) ? in.dp6
-                : (ok(in.dp3) ? in.dp3 * 2 : 0);
+        double dp6 = ok(in.dp6) ? in.dp6 : in.dp3 * 2;
         double dp3 = ok(in.dp3) ? in.dp3 : dp6 / 2;
         double accel = dp3 - (dp6 - dp3); // >0 caída frena / subida acelera
         double hum = in.extHum, temp = in.extTemp;
-        double spread = ok(o.spread) ? o.spread : 6;
+        // Rocio NaN no inventa spread seco (v4.6): neutro.
+        double spread = o.spread;
         double dHum = ok(in.dHum6) ? in.dHum6 : 0;
         double dDew = ok(in.dDew6) ? in.dDew6 : 0;
         boolean night = in.hourLocal >= 20 || in.hourLocal < 8;
@@ -182,7 +201,10 @@ public class ForecastModel {
         score[CLOUDY] = cloud + (Math.abs(dp6) < 1.5 ? 0.5 : 0);
         score[WORSEN_RAIN] = wet;
         score[RAIN] = wet - 0.4 + (hum >= 88 && spread <= 2 ? 0.8 : 0);
-        score[SNOW] = wet + (temp <= 1.5 ? 0.9 : -2.0);
+        // Nieve exige humedad de verdad (v4.6), no solo frio.
+        score[SNOW] = (temp <= 1.5 && hum >= 70
+                && ok(spread) && spread <= 3.5)
+                ? wet + 0.9 : -2.0;
         score[IMPROVE] = improve + (p < 1018 ? 0.5 : -0.3);
         score[FOG_FROST] = fog;
         score[UNSTABLE] = Math.max(0, wet - 1.2)
@@ -290,7 +312,9 @@ public class ForecastModel {
                     .append(" %/6 h");
         }
         if (third.length() == 0) {
-            third.append(spread >= 5 ? "aire seco, sin frente a la vista"
+            third.append(!ok(spread)
+                    ? "sin punto de rocío fiable"
+                    : spread >= 5 ? "aire seco, sin frente a la vista"
                     : "aire húmedo, vigilar cambios");
         }
         o.reasons.add(third.toString());
@@ -307,6 +331,15 @@ public class ForecastModel {
         public boolean fogProxy;     // >=2 h spread<=1 y T<=4
         public double pressureDelta = Double.NaN;
         public double pressureSwing = Double.NaN;
+        // Cobertura real de la ventana (v4.6): huecos no sesgan.
+        public long firstSampleMin = -1;
+        public long lastSampleMin = -1;
+        public long maxGapMin = 0;
+        public boolean coverageOk() {
+            return samples >= 8 && firstSampleMin >= 0
+                    && lastSampleMin - firstSampleMin >= 540
+                    && maxGapMin <= 180;
+        }
     }
 
     public static class Record {
@@ -361,7 +394,7 @@ public class ForecastModel {
          * Devuelve true si evaluó (había datos suficientes).
          */
         public boolean evaluate(Record r, Outcome oc) {
-            if (r.evaluated || oc == null || oc.samples < 4
+            if (r.evaluated || oc == null || !oc.coverageOk()
                     || r.regime <= 0 || r.regime >= REGIMES) {
                 return false;
             }
@@ -385,44 +418,50 @@ public class ForecastModel {
         // 10 regímenes x 3 números: muy por debajo de 2 KB y
         // tamaño constante, no crece con los años.
         public String encode() {
+            // v4.6 (v4): el sesgo se mueve en pasos de 0,015;
+            // cuantizarlo a 0,1 al persistir lo borraba o lo
+            // redondeaba a un valor que nunca aprendio. Ahora
+            // 4 decimales; v1-v3 se siguen leyendo como antes.
             StringBuilder sb = new StringBuilder();
-            sb.append("v3;").append(processedThroughMin);
+            sb.append("v4;").append(processedThroughMin);
             for (int i = 0; i < REGIMES; i++) {
-                sb.append(';').append(q(bias[i])).append(',')
-                        .append(q(calibration[i])).append(',')
-                        .append(q(effectiveN[i]));
+                sb.append(';').append(q4(bias[i])).append(',')
+                        .append(q4(calibration[i])).append(',')
+                        .append(q4(effectiveN[i]));
             }
             return sb.toString();
         }
 
-        private static String q(double v) {
+        private static String q4(double v) {
             return Double.isNaN(v) ? "x"
-                    : String.valueOf(Math.round(v * 10));
+                    : String.valueOf(Math.round(v * 10000));
         }
-        private static double unq(String s) {
+        private static double unq(String s, boolean v4) {
             return "x".equals(s) ? Double.NaN
-                    : Long.parseLong(s) / 10.0;
+                    : Long.parseLong(s) / (v4 ? 10000.0 : 10.0);
         }
 
         public static Learning decode(String s) {
             Learning l = new Learning();
             if (s == null || !(s.startsWith("v1")
                     || s.startsWith("v2")
-                    || s.startsWith("v3"))) return l;
+                    || s.startsWith("v3")
+                    || s.startsWith("v4"))) return l;
+            boolean v4 = s.startsWith("v4");
             try {
                 String[] lines = s.split("\n");
                 String[] head = lines[0].split(";");
                 int off = 1;
-                if ((s.startsWith("v2") || s.startsWith("v3"))
-                        && head.length > 1) {
+                if ((s.startsWith("v2") || s.startsWith("v3")
+                        || v4) && head.length > 1) {
                     l.processedThroughMin = Long.parseLong(head[1]);
                     off = 2;
                 }
                 for (int i = 0; i < REGIMES && i + off < head.length; i++) {
                     String[] p = head[i + off].split(",");
-                    l.bias[i] = clamp(unq(p[0]), -MAX_BIAS, MAX_BIAS);
-                    l.calibration[i] = clamp(unq(p[1]), -18, 12);
-                    l.effectiveN[i] = Math.max(0, unq(p[2]));
+                    l.bias[i] = clamp(unq(p[0], v4), -MAX_BIAS, MAX_BIAS);
+                    l.calibration[i] = clamp(unq(p[1], v4), -18, 12);
+                    l.effectiveN[i] = Math.max(0, unq(p[2], v4));
                 }
                 // Casos legacy (v1/v2): se descartan, no se guardan.
             } catch (Exception e) {
@@ -439,14 +478,24 @@ public class ForecastModel {
      * Marca de agua: ninguna hora se entrena dos veces.
      */
     public int trainRetrospective(SeriesData d, int maxCases) {
+        return trainRetrospective(d, maxCases,
+                System.currentTimeMillis() / 60000L);
+    }
+
+    public int trainRetrospective(SeriesData d, int maxCases,
+                                  long nowMin) {
         if (d == null || d.n == 0) return 0;
         long last = d.tMin[d.n - 1];
-        long end = last - 720;
+        // v4.6: nunca entrenar con futuro (marcas importadas o de
+        // un reloj mal puesto no son resultados observables).
+        long end = Math.min(last, nowMin) - 720;
         long start;
         if (processedThroughMin > 0) {
             start = processedThroughMin + 60;
         } else {
-            start = Math.max(d.tMin[0], last - 30L * 1440);
+            // Primera hora con tendencia real disponible; antes
+            // no hay caso evaluable y la marca no debe atascarse.
+            start = Math.max(d.tMin[0] + 1440, last - 30L * 1440);
         }
         start = ((start + 59) / 60) * 60;
         int trained = 0, processed = 0;
@@ -471,8 +520,22 @@ public class ForecastModel {
             r.spread = out.spread;
             r.dHum6 = in.dHum6;
             Outcome oc = outcomeAt(d, t);
-            if (evaluate(r, oc)) trained++;
-            // Caso descartado tras evaluar: solo quedan agregados.
+            if (!evaluate(r, oc)) {
+                // v4.7 (L1): un hueco permanente ya no mata el
+                // aprendizaje para siempre. Si la ventana de
+                // resultado (t, t+12 h] salio del anillo de 7 dias
+                // de la estacion, ya no puede completarse
+                // descargando: se salta y la marca avanza. Si aun
+                // puede completarse, se espera sin saltar (v4.6).
+                boolean cannotComplete = t + 720
+                        <= nowMin - 7L * 1440
+                        || t + 720 <= last - 7L * 1440;
+                if (!cannotComplete) break;
+                processedThroughMin = t;
+                processed++;
+                continue;
+            }
+            trained++;
             processedThroughMin = t;
             processed++;
         }
@@ -505,16 +568,57 @@ public class ForecastModel {
     private static double valueAt(SeriesData d, double[] v, long t,
                                   long maxAgeMin) {
         int i = idxAtOrBefore(d, t);
-        while (i >= 0 && Double.isNaN(v[i])) i--;
+        while (i >= 0 && Double.isNaN(v[i])
+                && t - d.tMin[i] <= maxAgeMin) i--;
         if (i < 0 || t - d.tMin[i] > maxAgeMin) return Double.NaN;
         return v[i];
     }
 
+    private static int idxNearest(SeriesData d, double[] v, long t,
+                                  long maxOffMin) {
+        int i = idxAtOrBefore(d, t + maxOffMin);
+        int best = -1;
+        long bestOff = Long.MAX_VALUE;
+        for (int k = Math.max(0, i - 4); k <= i && k < d.n; k++) {
+            if (Double.isNaN(v[k])) continue;
+            long off = Math.abs(d.tMin[k] - t);
+            if (off <= maxOffMin && off < bestOff) {
+                bestOff = off;
+                best = k;
+            }
+        }
+        return best;
+    }
+
+    /** Ultima muestra valida en o antes de t, a lo sumo maxAge. */
+    private static int idxAtOrBeforeValue(SeriesData d, double[] v,
+                                          long t, long maxAgeMin) {
+        int i = idxAtOrBefore(d, t);
+        while (i >= 0 && Double.isNaN(v[i])
+                && t - d.tMin[i] <= maxAgeMin) i--;
+        return i >= 0 && t - d.tMin[i] <= maxAgeMin ? i : -1;
+    }
+
     private static double trend(SeriesData d, double[] v, long t,
                                 long spanMin) {
-        double now = valueAt(d, v, t, 120);
-        double then = valueAt(d, v, t - spanMin, 90);
-        return ok(now) && ok(then) ? now - then : Double.NaN;
+        // v4.6: span real. Antes «6 h» podia ser 2,5-9,5 h segun
+        // la edad de cada extremo. Ahora cada extremo debe estar
+        // cerca de su hora y el span real a +-60 min del nominal.
+        // v4.7 (L2): el extremo «ahora» solo usa muestras <= t;
+        // antes idxNearest admitia hasta t+60: fuga de futuro en
+        // las tendencias (entrenar/predecir con datos de despues).
+        int nowI = idxAtOrBeforeValue(d, v, t, 60);
+        int thenI = idxNearest(d, v, t - spanMin, 45);
+        if (nowI < 0 || thenI < 0) return Double.NaN;
+        long realSpan = d.tMin[nowI] - d.tMin[thenI];
+        if (Math.abs(realSpan - spanMin) > 60) return Double.NaN;
+        return v[nowI] - v[thenI];
+    }
+
+    private static long ageOf(SeriesData d, double[] v, long t) {
+        int i = idxAtOrBefore(d, t);
+        while (i >= 0 && Double.isNaN(v[i])) i--;
+        return i < 0 ? -1 : t - d.tMin[i];
     }
 
     /**
@@ -528,10 +632,14 @@ public class ForecastModel {
                 .atZone(ZoneId.systemDefault());
         in.hourLocal = z.getHour();
         in.month = z.getMonthValue();
-        in.seaPressure = valueAt(d, d.sea, tMin, 180);
-        in.homePressure = valueAt(d, d.home, tMin, 180);
-        in.extTemp = valueAt(d, d.temp, tMin, 180);
-        in.extHum = valueAt(d, d.hum, tMin, 180);
+        in.seaPressure = valueAt(d, d.sea, tMin, 120);
+        in.homePressure = valueAt(d, d.home, tMin, 120);
+        in.extTemp = valueAt(d, d.temp, tMin, 120);
+        in.extHum = valueAt(d, d.hum, tMin, 120);
+        in.extAgeMin = Math.max(ageOf(d, d.temp, tMin),
+                ageOf(d, d.hum, tMin));
+        in.pressureAgeMin = ok(in.seaPressure)
+                ? ageOf(d, d.sea, tMin) : ageOf(d, d.home, tMin);
         double[] p = ok(in.seaPressure) ? d.sea : d.home;
         in.dp3 = trend(d, p, tMin, 180);
         in.dp6 = trend(d, p, tMin, 360);
@@ -569,6 +677,13 @@ public class ForecastModel {
             long t = d.tMin[i];
             if (t > tMin + 720) break;
             if (ok(d.temp[i]) && ok(d.hum[i])) {
+                if (oc.firstSampleMin < 0) {
+                    oc.firstSampleMin = t;
+                } else {
+                    oc.maxGapMin = Math.max(oc.maxGapMin,
+                            t - oc.lastSampleMin);
+                }
+                oc.lastSampleMin = t;
                 oc.samples++;
                 humSum += d.hum[i];
                 double dew = dewPoint(d.temp[i], d.hum[i]);

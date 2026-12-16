@@ -310,12 +310,23 @@ public class IconView extends View {
         paint.setStyle(Paint.Style.FILL);
         c.drawRect(86, 40, 96, 60, paint);
         // Carga
+        // v4.6: bateria desconocida no inventa un 85 %: sin relleno
+        // y con «?»; baja conocida, relleno corto rojo con «!».
+        boolean unknown = batteryLevel < 0 && !batteryLow;
         int level = batteryLevel >= 0 ? Math.min(100, batteryLevel)
-                : (batteryLow ? 12 : 85);
+                : (batteryLow ? 12 : 0);
         float innerW = 72f * level / 100f;
         paint.setColor(batteryLow ? RED : GREEN);
         if (innerW > 2) {
             c.drawRoundRect(new RectF(7, 33, 7 + innerW, 67), 5, 5, paint);
+        }
+        if (unknown) {
+            paint.setColor(INK);
+            paint.setTextSize(44);
+            paint.setFakeBoldText(true);
+            paint.setTextAlign(Paint.Align.CENTER);
+            c.drawText("?", 42, 68, paint);
+            paint.setFakeBoldText(false);
         }
         if (batteryLow) {
             // Aviso: signo de exclamacion

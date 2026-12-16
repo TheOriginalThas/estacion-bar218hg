@@ -6,7 +6,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Regla v3.15 de el usuario: el historico solo se intenta descargar
+ * Regla v3.15 del usuario: el historico solo se intenta descargar
  * automaticamente en la primera conexion de cada dia natural local,
  * por estacion. Despues solo con el boton manual, que ademas
  * reconecta si hace falta. La unica excepcion automatica posterior

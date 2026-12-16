@@ -55,6 +55,10 @@ public class BleManager {
                                 boolean isStation);
         void onHistoryFrame(byte[] data);
         void onWriteDone(String what, boolean ok);
+        /** Comando de historico escrito (o no) en atMs (v4.6):
+         *  los temporizadores y la ancla parten de la escritura,
+         *  no de cuando se pidio. */
+        void onHistoryWriteDone(int dataType, boolean ok, long atMs);
         /** No se pudo leer la configuracion actual de la estacion: la UI
          *  debe pedir confirmacion explicita antes de escribir con ceros. */
         void onSyncConfirmNeeded(String reason);
@@ -87,11 +91,19 @@ public class BleManager {
     private final BluetoothAdapter adapter;
 
     public final Map<String, Seen> seen = new LinkedHashMap<String, Seen>();
+    /** Copia segura de los dispositivos vistos (v4.4). */
+    public synchronized List<Seen> seenSnapshot() {
+        return new ArrayList<Seen>(seen.values());
+    }
     private BluetoothLeScanner scanner;
-    private boolean scanning = false;
+    private volatile boolean scanning = false;
     private final Runnable scanStop = new Runnable() {
         public void run() {
             stopScan();
+            if (!wantConnected && !connected) {
+                status("Búsqueda terminada; pulsa Buscar para "
+                        + "repetirla");
+            }
             // Si esperabamos reconocer la estacion por huella y no ha
             // anunciado, reintentar el escaneo tras una pausa.
             if (wantConnected && !connected && reconnectHash != null
@@ -112,15 +124,39 @@ public class BleManager {
     };
 
     private BluetoothGatt gatt;
+    // v4.4: generacion de sesion. Cada conexion nueva y cada cierre
+    // la incrementan; todo callback y toda trama entregada al hilo
+    // principal comprueban que pertenecen a la sesion actual, para
+    // no aceptar lecturas atrasadas de una sesion anterior tras
+    // reconectar (ni cerrar la sesion nueva por un callback viejo).
+    private volatile int sessionGeneration = 0;
+    // v4.4: un solo lock para todo el estado BLE (UI, binder y
+    // temporizadores). Los metodos de estado son synchronized y
+    // los callbacks entran con synchronized (this) via el helper.
+    /** v4.4: todo el estado BLE se toca solo en el hilo principal
+     *  (callbacks binder se repostean) y bajo synchronized. */
+    private boolean onMainThread() {
+        return Looper.myLooper() == Looper.getMainLooper();
+    }
+    private boolean isCurrentSession(BluetoothGatt g) {
+        return g != null && g == gatt;
+    }
     private String targetAddress;
     private String targetName;
     // Reconexion sin guardar la MAC en claro: sal + huella SHA-256 de la
     // direccion; al escanear se compara la huella de cada dispositivo.
     private String reconnectSalt;
     private String reconnectHash;
-    private boolean wantConnected = false;
-    private boolean connected = false;
+    private volatile boolean wantConnected = false;
+    private volatile boolean connected = false;
     private int reconnectAttempt = 0;
+    // v4.7 (B2): identidad ajena pendiente de decision: ni
+    // historico ni sincronizar hora hasta que el usuario decida.
+    private volatile boolean identityBlocked = false;
+    // v4.7 (B3): timeouts de conexion/descubrimiento.
+    private static final long CONNECT_TIMEOUT_MS = 20000;
+    private static final long DISCOVER_TIMEOUT_MS = 15000;
+    private Runnable connectTimeout;
     // Ahorro de bateria (v2.7): limite de reintentos automaticos.
     // -1 = sin limite (modo «Mantener conectado»); en los modos de
     // ahorro la UI pone un limite pequeno para no quedarse escaneando
@@ -147,8 +183,12 @@ public class BleManager {
         boolean historyPrepare; // CCCD command: al completar, esperar 2 s
         boolean historyWrite;   // escritura del comando de historico
         boolean historyFallbackTried;
+        long historyToken = 0;
+        long writeStartedAtMs = 0; // ancla B4: escritura del comando
+        int historyDataType = -1;
         int writeTypeOverride = -1;
         long id;
+        int generation; // sesion a la que pertenece (v4.4)
     }
     private long nextOpId = 1;
     // v3.12: traza GATT de bajo nivel de la ultima descarga, acotada
@@ -157,12 +197,37 @@ public class BleManager {
             new java.util.ArrayDeque<String>();
     private long traceStartMs = 0;
     private long lastHistoryFrameTraceMs = 0;
-    private boolean historyModeActive = false;
-    private int pendingHistoryDataType = -1;
+    private final HistoryRequestLogic.Gate historyGate =
+            new HistoryRequestLogic.Gate();
     private final Runnable historyWriteAfterPrepare = new Runnable() {
-        public void run() { enqueueHistoryWrite(false); }
+        public void run() { }
     };
-    private boolean syncInProgress = false;
+
+    private void notifyHistoryWriteDone(final int dataType,
+                                        final boolean ok) {
+        notifyHistoryWriteDone(dataType, ok,
+                System.currentTimeMillis());
+    }
+
+    private void notifyHistoryWriteDone(final int dataType,
+                                        final boolean ok,
+                                        final long atMs) {
+        handler.post(new Runnable() {
+            public void run() {
+                if (!shutdown) {
+                    listener.onHistoryWriteDone(dataType, ok, atMs);
+                }
+            }
+        });
+    }
+    private volatile boolean syncInProgress = false;
+    private volatile boolean shutdown = false;
+    // v4.6: generacion de sincronizacion; cada intento emite
+    // exactamente un resultado terminal (o confirmacion ceros).
+    private int syncGeneration = 0;
+    private boolean syncTerminalEmitted = true;
+    private boolean syncWriteAcked = false;
+    private boolean servicesReady = false;
     // Estado de la sincronizacion en curso para verificar despues:
     // trama anterior (leida o ceros confirmados), trama escrita y
     // descripcion de la hora escrita.
@@ -195,14 +260,21 @@ public class BleManager {
                 if (currentOp != op) return;
                 trace("timeout GATT op#" + op.id + " " + op.label
                         + " cola=" + queue.size());
-                log("Timeout en operacion GATT: " + op.label + " (se sigue con la cola)");
+                log("Timeout en operacion GATT: " + op.label + " (se cierra la sesion y se reconecta)");
                 boolean wasSyncRead = op.syncRead;
                 boolean wasSyncWrite = op.syncWrite;
                 boolean wasSyncVerify = op.syncVerify;
                 boolean wasSyncSubscribe = op.syncSubscribe;
                 boolean wasHistoryPrepare = op.historyPrepare;
                 currentOp = null;
-                if (wasHistoryPrepare) scheduleHistoryWrite();
+                // v4.4: la op sigue pendiente en la pila Bluetooth;
+                // seguir con la cola casaria callbacks con la op
+                // equivocada. Unico estado seguro: cerrar la sesion
+                // y reconectar si se queria estar conectado.
+                boolean reconnect = wantConnected;
+                connected = false;
+                closeGatt();
+                if (reconnect) scheduleReconnect();
                 if (wasSyncSubscribe && syncPhase != SYNC_IDLE) {
                     log("Sincronizar hora: la suscripcion a indicaciones de "
                             + "settings no confirmo; se espera indicacion "
@@ -216,14 +288,13 @@ public class BleManager {
                 } else if (wasSyncWrite) {
                     syncResult("Hora " + syncTimeText + " enviada, pero la "
                             + "estación no confirmó la escritura (timeout): "
-                            + "no se pudo verificar que los demás ajustes "
-                            + "quedaran intactos.", 1);
+                            + "no queda probada ni verificada.", 2);
                 } else if (wasSyncVerify) {
                     syncResult("Hora " + syncTimeText + " escrita. No se "
                             + "pudo verificar después que los demás ajustes "
                             + "quedaran intactos (la relectura no respondió).", 1);
                 }
-                pump();
+                // Sin pump(): la sesion se cerro por el timeout.
             }
         };
     }
@@ -308,6 +379,32 @@ public class BleManager {
         maxReconnectAttempts = max;
     }
     public String targetAddress() { return targetAddress; }
+
+    /** Bloquea historico/hora mientras se decide una ajena (B2). */
+    public void setIdentityBlocked(boolean blocked) {
+        identityBlocked = blocked;
+    }
+
+    public boolean isIdentityBlocked() { return identityBlocked; }
+
+    /**
+     * Olvida una estacion rechazada (v4.7, B2): antes quedaba como
+     * targetAddress y «Reconectar» volvia a ella y descargaba en
+     * el archivo de la conocida sin dialogo. La huella de la
+     * conocida no se toca.
+     */
+    public synchronized void forgetTargetIf(String address) {
+        if (address != null && address.equalsIgnoreCase(
+                targetAddress == null ? "" : targetAddress)) {
+            targetAddress = null;
+            targetName = null;
+            wantConnected = false;
+            cancelReconnect();
+            log("Estacion rechazada olvidada; no se reconectara "
+                    + "a ella");
+        }
+        identityBlocked = false;
+    }
     public String targetName() { return targetName; }
 
     /** ¿Hay una estacion conocida a la que reconectar sin buscar? */
@@ -317,14 +414,18 @@ public class BleManager {
     }
 
     private void log(final String msg) {
+        if (shutdown) return;
         handler.post(new Runnable() {
-            public void run() { listener.onLog(msg); }
+            public void run() { if (!shutdown) listener.onLog(msg); }
         });
     }
 
     private void status(final String s) {
+        if (shutdown) return;
         handler.post(new Runnable() {
-            public void run() { listener.onConnectionChanged(s); }
+            public void run() {
+                if (!shutdown) listener.onConnectionChanged(s);
+            }
         });
     }
 
@@ -332,7 +433,16 @@ public class BleManager {
 
     private final ScanCallback scanCallback = new ScanCallback() {
         @Override
-        public void onScanResult(int callbackType, ScanResult result) {
+        public void onScanResult(final int callbackType,
+                                 final ScanResult result) {
+            if (!onMainThread()) {
+                handler.post(new Runnable() {
+                    public void run() {
+                        onScanResult(callbackType, result);
+                    }
+                });
+                return;
+            }
             BluetoothDevice d = result.getDevice();
             if (d == null) return;
             String name = null;
@@ -346,6 +456,12 @@ public class BleManager {
                 s = new Seen();
                 s.address = d.getAddress();
                 seen.put(s.address, s);
+                // v4.4: cota de memoria/direcciones retenidas.
+                while (seen.size() > 200) {
+                    String oldest = seen.keySet().iterator().next();
+                    if (oldest.equals(s.address)) break;
+                    seen.remove(oldest);
+                }
                 if (name != null && name.contains("IDTW")) {
                     log("Estacion detectada: \"" + name + "\" (direccion oculta)"
                             + " RSSI " + result.getRssi());
@@ -377,24 +493,43 @@ public class BleManager {
         }
 
         @Override
-        public void onScanFailed(int errorCode) {
+        public void onScanFailed(final int errorCode) {
+            if (!onMainThread()) {
+                handler.post(new Runnable() {
+                    public void run() { onScanFailed(errorCode); }
+                });
+                return;
+            }
             scanning = false;
+            handler.removeCallbacks(scanStop);
             log("Fallo de escaneo BLE, codigo " + errorCode);
+            status("Escaneo detenido (error " + errorCode
+                    + "); pulsa Buscar para reintentarlo");
             handler.post(new Runnable() {
-                public void run() { listener.onScanChanged(); }
+                public void run() {
+                    if (!shutdown) listener.onScanChanged();
+                }
             });
         }
     };
 
-    public void startScan() {
-        if (adapter == null || !adapter.isEnabled()) {
-            log("Bluetooth apagado o no disponible");
+    public synchronized void startScan() {
+        if (shutdown) return;
+        if (adapter == null) {
+            log("Este movil no tiene Bluetooth");
+            status("Sin Bluetooth en este móvil");
+            return;
+        }
+        if (!adapter.isEnabled()) {
+            log("Bluetooth apagado");
+            status("Bluetooth apagado; actívalo y pulsa Buscar");
             return;
         }
         if (scanning) return;
         scanner = adapter.getBluetoothLeScanner();
         if (scanner == null) {
             log("Sin escaner BLE");
+            status("Sin escáner BLE en este móvil");
             return;
         }
         // SCAN_MODE_BALANCED en vez de LOW_LATENCY: la estacion anuncia
@@ -410,12 +545,14 @@ public class BleManager {
             handler.removeCallbacks(scanStop);
             handler.postDelayed(scanStop, SCAN_PERIOD_MS);
         } catch (SecurityException e) {
+            scanning = false;
             log("Sin permiso de escaneo: " + e.getMessage());
+            status("Sin permiso Bluetooth; concédelo y pulsa Buscar");
         }
-        listener.onScanChanged();
+        if (!shutdown) listener.onScanChanged();
     }
 
-    public void stopScan() {
+    public synchronized void stopScan() {
         handler.removeCallbacks(scanStop);
         if (scanning && scanner != null) {
             try { scanner.stopScan(scanCallback); } catch (Exception ignored) {}
@@ -426,26 +563,90 @@ public class BleManager {
 
     // ---------------- Conexion ----------------
 
-    public void connect(String address, String name) {
+    public synchronized void connect(String address, String name) {
+        if (address == null
+                || !BluetoothAdapter.checkBluetoothAddress(address)) {
+            log("Direccion Bluetooth no valida; no se conecta");
+            return;
+        }
+        if (adapter == null) {
+            wantConnected = false;
+            log("Este movil no tiene Bluetooth");
+            status("Sin Bluetooth en este móvil");
+            return;
+        }
         wantConnected = true;
         reconnectAttempt = 0;
         targetAddress = address;
         targetName = name;
         stopScan();
-        if (adapter == null) return;
-        BluetoothDevice d = adapter.getRemoteDevice(address);
+        BluetoothDevice d;
+        try {
+            d = adapter.getRemoteDevice(address);
+        } catch (Exception e) {
+            log("No se pudo preparar la conexion: " + e.getMessage());
+            return;
+        }
         connectInternal(d);
     }
 
-    private void connectInternal(BluetoothDevice d) {
+    private synchronized void connectInternal(BluetoothDevice d) {
         closeGatt();
+        sessionGeneration++;
         status("Conectando a " + (targetName != null ? targetName
                 : Protocol.maskedAddress(targetAddress)) + "...");
         log("Conectando a " + Protocol.maskedAddress(d.getAddress()));
-        gatt = d.connectGatt(ctx, false, gattCallback, BluetoothDevice.TRANSPORT_LE);
+        try {
+            gatt = d.connectGatt(ctx, false, gattCallback,
+                    BluetoothDevice.TRANSPORT_LE);
+        } catch (SecurityException e) {
+            log("Sin permiso Bluetooth para conectar");
+            gatt = null;
+            wantConnected = false;
+            connected = false;
+            status("Sin permiso Bluetooth; concédelo y pulsa "
+                    + "Reconectar");
+            return;
+        }
         if (gatt == null) {
             log("connectGatt devolvio null");
+            status("No se pudo iniciar la conexión; reintentando…");
             scheduleReconnect();
+            return;
+        }
+        armConnectTimeout(sessionGeneration, CONNECT_TIMEOUT_MS,
+                "conectar");
+    }
+
+    /** Timeout connect/discover (v4.7, B3): sin el, una sesion que
+     *  nunca conecta ni descubre quedaba zombi y el limite de
+     *  reconexiones nunca actuaba. */
+    private void armConnectTimeout(final int generation,
+                                   long delayMs,
+                                   final String phase) {
+        if (connectTimeout != null) {
+            handler.removeCallbacks(connectTimeout);
+        }
+        connectTimeout = new Runnable() {
+            public void run() {
+                if (generation != sessionGeneration
+                        || servicesReady || shutdown) return;
+                log("Timeout al " + phase + " (" + delayMs
+                        + " ms); se cierra y cuenta como intento");
+                boolean reconnect = wantConnected;
+                connected = false;
+                closeGatt();
+                if (reconnect) scheduleReconnect();
+                else status("Desconectado");
+            }
+        };
+        handler.postDelayed(connectTimeout, delayMs);
+    }
+
+    private void cancelConnectTimeout() {
+        if (connectTimeout != null) {
+            handler.removeCallbacks(connectTimeout);
+            connectTimeout = null;
         }
     }
 
@@ -465,7 +666,11 @@ public class BleManager {
     }
 
     /** Reconectar reconociendo la estacion por su huella al escanear. */
-    public void reconnectByHash(String salt, String hash, String name) {
+    public synchronized void reconnectByHash(String salt, String hash, String name) {
+        if (hash == null || hash.length() == 0) {
+            log("Sin huella valida de la estacion; no se reconecta");
+            return;
+        }
         wantConnected = true;
         reconnectAttempt = 0;
         hashScanRounds = 0;
@@ -480,6 +685,20 @@ public class BleManager {
         disconnectInternal("Desconectado");
     }
 
+    /** v4.4: parada total al destruir la actividad. */
+    public synchronized void shutdown() {
+        shutdown = true;
+        wantConnected = false;
+        cancelReconnect();
+        handler.removeCallbacksAndMessages(null);
+        stopScan();
+        if (gatt != null) {
+            try { gatt.disconnect(); } catch (Exception ignored) {}
+        }
+        closeGatt();
+        connected = false;
+    }
+
     /**
      * Desconexion limpia por ahorro de bateria: se suelta la estacion
      * pero se conserva su identidad solo en memoria (nunca en disco en
@@ -489,7 +708,7 @@ public class BleManager {
         disconnectInternal("Desconectado (ahorro de batería)");
     }
 
-    private void disconnectInternal(String statusText) {
+    private synchronized void disconnectInternal(String statusText) {
         wantConnected = false;
         cancelReconnect();
         stopScan();
@@ -506,7 +725,7 @@ public class BleManager {
      * escanear si su direccion sigue en memoria. Devuelve false si no
      * se conoce ninguna y hay que buscarla por huella.
      */
-    public boolean reconnectKnown() {
+    public synchronized boolean reconnectKnown() {
         if (connected) return true;
         if (targetAddress != null && adapter != null) {
             wantConnected = true;
@@ -522,19 +741,31 @@ public class BleManager {
         return false;
     }
 
-    private void closeGatt() {
+    private synchronized void closeGatt() {
+        cancelConnectTimeout();
+        sessionGeneration++;
+        connected = false;
         trace("cierre GATT; cola=" + queue.size()
                 + " enVuelo=" + (currentOp == null ? "-"
                         : currentOp.label));
         queue.clear();
         currentOp = null;
-        historyModeActive = false;
-        pendingHistoryDataType = -1;
+        servicesReady = false;
+        historyGate.reset();
         handler.removeCallbacks(historyWriteAfterPrepare);
-        if (syncInProgress && syncWritten != null) {
-            syncResult("Sincronización interrumpida por la desconexión: "
-                    + "no se pudo verificar que los demás ajustes "
-                    + "quedaran intactos.", 1);
+        if (syncInProgress && !syncTerminalEmitted) {
+            // v4.6: siempre resultado, tambien desconectar antes
+            // de escribir. Dia sincronizado solo con escritura
+            // probada (ack): nivel 1 = escrita sin verificar,
+            // nivel 2 = no probada.
+            syncResult(syncWriteAcked
+                    ? "Hora escrita, pero la desconexión impidió "
+                            + "verificar que los demás ajustes "
+                            + "quedaran intactos."
+                    : "Sincronización interrumpida por la "
+                            + "desconexión antes de probar la "
+                            + "escritura; la hora no queda ajustada.",
+                    syncWriteAcked ? 1 : 2);
         }
         syncInProgress = false;
         syncPhase = SYNC_IDLE;
@@ -550,7 +781,7 @@ public class BleManager {
         }
     }
 
-    private void scheduleReconnect() {
+    private synchronized void scheduleReconnect() {
         if (!wantConnected || targetAddress == null) return;
         cancelReconnect();
         if (maxReconnectAttempts >= 0
@@ -592,7 +823,7 @@ public class BleManager {
         handler.postDelayed(reconnectRunnable, wait);
     }
 
-    private void cancelReconnect() {
+    private synchronized void cancelReconnect() {
         if (reconnectRunnable != null) {
             handler.removeCallbacks(reconnectRunnable);
             reconnectRunnable = null;
@@ -601,8 +832,9 @@ public class BleManager {
 
     // ---------------- Cola GATT ----------------
 
-    private void enqueue(Op op) {
+    private synchronized void enqueue(Op op) {
         op.id = nextOpId++;
+        op.generation = sessionGeneration;
         queue.add(op);
         trace("encola op#" + op.id + " " + op.label
                 + " cola=" + queue.size()
@@ -611,11 +843,19 @@ public class BleManager {
         pump();
     }
 
-    private void pump() {
+    private synchronized void pump() {
         if (currentOp != null || gatt == null) return;
         final Op op = queue.poll();
         if (op == null) return;
+        if (op.generation != sessionGeneration) {
+            trace("op de sesion anterior descartada: " + op.label);
+            pump();
+            return;
+        }
         currentOp = op;
+        if (op.historyWrite) {
+            op.writeStartedAtMs = System.currentTimeMillis();
+        }
         boolean started = false;
         String detail = "";
         try {
@@ -658,9 +898,18 @@ public class BleManager {
         if (!started) {
             log("No se pudo iniciar: " + op.label);
             currentOp = null;
-            if (op.historyPrepare) scheduleHistoryWrite();
-            if (op.historyWrite && !op.historyFallbackTried) {
-                enqueueHistoryWrite(true);
+            if (op.historyPrepare
+                    && historyGate.isCurrent(op.historyToken)) {
+                scheduleHistoryWrite(op.historyToken);
+            }
+            if (op.historyWrite) {
+                if (historyGate.writeFinished(op.historyToken,
+                        false, op.historyFallbackTried)) {
+                    enqueueHistoryWrite(true, op.historyToken);
+                } else if (historyGate.pendingToken() == 0) {
+                    notifyHistoryWriteDone(op.historyDataType, false,
+                            op.writeStartedAtMs);
+                }
             }
             if (op.syncRead) {
                 syncInProgress = false;
@@ -693,6 +942,13 @@ public class BleManager {
                 public void run() {
                     if (currentOp != op) return;
                     boolean wasSyncWrite = op.syncWrite;
+                    if (op.historyWrite
+                            && historyGate.isCurrent(op.historyToken)) {
+                        historyGate.writeFinished(op.historyToken,
+                                true, true);
+                        notifyHistoryWriteDone(op.historyDataType, true,
+                                op.writeStartedAtMs);
+                    }
                     finishOp(op, "sin respuesta");
                     if (wasSyncWrite) onSyncWriteDone(true, false);
                 }
@@ -700,7 +956,7 @@ public class BleManager {
         }
     }
 
-    private boolean finishOp(Op expected, String how) {
+    private synchronized boolean finishOp(Op expected, String how) {
         if (currentOp == null || currentOp != expected) {
             trace("callback tardio/ajeno ignorado (" + how + "); enVuelo="
                     + (currentOp == null ? "-" : currentOp.label));
@@ -737,7 +993,7 @@ public class BleManager {
 
     // ---------------- Activacion tras descubrir servicios ----------------
 
-    private void onServicesReady(BluetoothGatt g) {
+    private synchronized void onServicesReady(BluetoothGatt g) {
         StringBuilder dump = new StringBuilder();
         List<BluetoothGattCharacteristic> toSubscribe = new ArrayList<BluetoothGattCharacteristic>();
         List<BluetoothGattCharacteristic> toRead = new ArrayList<BluetoothGattCharacteristic>();
@@ -778,12 +1034,31 @@ public class BleManager {
         final boolean isStation = Protocol.hasStationService(serviceUuids);
         final String addr = targetAddress;
         final String name = targetName;
+        final int generation = sessionGeneration;
         handler.post(new Runnable() {
             public void run() {
+                if (generation != sessionGeneration || shutdown) return;
                 listener.onServicesDiscovered(dumpText);
                 listener.onStationValidated(addr, name, isStation);
             }
         });
+        if (!isStation) {
+            // v4.6: dispositivo no BAR218HG se desconecta ya, sin
+            // suscripciones ni consumir intento diario (la UI no
+            // arranca cola sin validacion).
+            log("El dispositivo no expone el servicio BAR218HG; "
+                    + "desconectando sin guardar nada");
+            wantConnected = false;
+            connected = false;
+            closeGatt();
+            status("Ese dispositivo no es una BAR218HG; "
+                    + "desconectado");
+            return;
+        }
+        servicesReady = true;
+        cancelConnectTimeout();
+        reconnectAttempt = 0; // servicios BAR218HG validados (B3)
+        hashScanRounds = 0;
         log("Servicios descubiertos: " + g.getServices().size()
                 + ", suscripciones: " + toSubscribe.size() + ", lecturas: " + toRead.size());
 
@@ -832,10 +1107,26 @@ public class BleManager {
 
     // ---------------- Comandos ----------------
 
+    private void beginSyncAttempt() {
+        syncGeneration++;
+        syncTerminalEmitted = false;
+        syncWriteAcked = false;
+    }
+
     private void syncConfirmNeeded(final String reason) {
+        if (syncTerminalEmitted) return;
+        syncTerminalEmitted = true;
+        syncInProgress = false;
+        syncPhase = SYNC_IDLE;
+        handler.removeCallbacks(syncIndicationTimeout);
         log("Sincronizar hora: NO se escribe a ciegas (" + reason + ")");
+        final int gen = syncGeneration;
         handler.post(new Runnable() {
-            public void run() { listener.onSyncConfirmNeeded(reason); }
+            public void run() {
+                if (!shutdown && gen == syncGeneration) {
+                    listener.onSyncConfirmNeeded(reason);
+                }
+            }
         });
     }
 
@@ -846,9 +1137,14 @@ public class BleManager {
      * falla o la trama no mide 20 bytes, no se escribe nada y la UI pide
      * confirmacion explicita para escribir con ceros (syncTimeForceZeros).
      */
-    public boolean syncTime() {
+    public synchronized boolean syncTime() {
+        if (identityBlocked) {
+            log("Sincronizar hora: identidad pendiente de "
+                    + "decision; no se toca la estacion ajena");
+            return false;
+        }
         BluetoothGattCharacteristic c = chars.get(Protocol.SETTINGS);
-        if (!connected || c == null) {
+        if (!connected || !servicesReady || c == null) {
             log("Sincronizar hora: sin conexion o sin caracteristica settings");
             return false;
         }
@@ -856,7 +1152,12 @@ public class BleManager {
             log("Sincronizar hora: ya hay una sincronizacion en curso");
             return true;
         }
+        if (!historyGate.syncAllowed(false)) {
+            log("Sincronizar hora: espera a que termine el historico");
+            return false;
+        }
         int props = c.getProperties();
+        beginSyncAttempt();
         syncInProgress = true;
         if ((props & BluetoothGattCharacteristic.PROPERTY_READ) != 0) {
             log("Sincronizar hora: leyendo primero la configuracion actual...");
@@ -919,7 +1220,9 @@ public class BleManager {
     private void onSyncIndicationTimeout() {
         if (syncPhase == SYNC_WAIT_BEFORE) {
             syncPhase = SYNC_IDLE;
-            if (lastSettingsFrame != null && lastSettingsFrame.length == 20) {
+            if (lastSettingsFrame != null && lastSettingsFrame.length == 20
+                    && System.currentTimeMillis() - lastSettingsAt
+                            <= 60000) {
                 log("Sincronizar hora: no llego indicacion nueva; se usa "
                         + "la ultima configuracion recibida por indicacion "
                         + "en esta conexion (hace "
@@ -961,7 +1264,17 @@ public class BleManager {
 
     /** Escritura con el resto de campos a cero, como la app original.
      *  Solo tras confirmacion explicita del usuario en la UI. */
-    public boolean syncTimeForceZeros() {
+    public synchronized boolean syncTimeForceZeros() {
+        if (identityBlocked) {
+            log("Sincronizar hora: identidad pendiente; no se "
+                    + "escribe en la estacion ajena");
+            return false;
+        }
+        if (!historyGate.syncAllowed(syncInProgress)) {
+            log("Sincronizar hora con ceros: ya hay otra operacion "
+                    + "en curso");
+            return false;
+        }
         BluetoothGattCharacteristic c = chars.get(Protocol.SETTINGS);
         if (!connected || c == null) {
             log("Sincronizar hora: sin conexion o sin caracteristica settings");
@@ -971,6 +1284,7 @@ public class BleManager {
         byte[] b = Protocol.buildSettingsFrame(null, cal);
         log("Settings a escribir CON CEROS (confirmado por el usuario): "
                 + Protocol.hexSettingsMasked(b));
+        beginSyncAttempt();
         syncInProgress = true;
         syncBefore = new byte[20];
         syncWritten = b;
@@ -1033,14 +1347,21 @@ public class BleManager {
     }
 
     private void syncResult(final String summary, final int nivel) {
+        if (syncTerminalEmitted) return;
+        syncTerminalEmitted = true;
         syncInProgress = false;
         syncPhase = SYNC_IDLE;
         handler.removeCallbacks(syncIndicationTimeout);
         syncBefore = null;
         syncWritten = null;
         log("Sincronizar hora: " + summary);
+        final int gen = syncGeneration;
         handler.post(new Runnable() {
-            public void run() { listener.onSyncResult(summary, nivel); }
+            public void run() {
+                if (!shutdown && gen == syncGeneration) {
+                    listener.onSyncResult(summary, nivel);
+                }
+            }
         });
     }
 
@@ -1051,6 +1372,7 @@ public class BleManager {
      * verificar en vez de darlo por bueno.
      */
     private void onSyncWriteDone(boolean ok, boolean confirmed) {
+        if (ok && confirmed) syncWriteAcked = true;
         if (!ok) {
             syncResult("La estación rechazó la escritura de la hora; "
                     + "no se ha cambiado nada que sepamos.", 2);
@@ -1113,6 +1435,16 @@ public class BleManager {
             return;
         }
         if (diff.length == 0) {
+            // v4.4: verificar tambien la hora: si la estacion
+            // ignoro la escritura, el resto coincide pero el reloj
+            // no se movio, y no debe darse por verificada.
+            if (!Protocol.settingsTimeMatchesNow(value, 180000)) {
+                syncResult("Hora " + syncTimeText + " enviada, pero al "
+                        + "releer la configuración la hora de la "
+                        + "estación no coincide con la del móvil: no "
+                        + "se da por verificada.", 2);
+                return;
+            }
             syncResult("Hora " + syncTimeText + " escrita y verificada: "
                     + "el resto de ajustes quedó intacto"
                     + (syncForcedZeros
@@ -1140,7 +1472,28 @@ public class BleManager {
      * ayer, pero la secuencia original es la referencia probada y
      * evita que indicaciones en vivo compitan con la rafaga.
      */
-    public boolean requestHistory(int dataType) {
+    public boolean isServicesReady() { return servicesReady; }
+
+    public synchronized boolean requestHistory(int dataType) {
+        if (identityBlocked) {
+            log("Historico: identidad pendiente de decision; "
+                    + "no se descarga de la estacion ajena");
+            return false;
+        }
+        if (!servicesReady) {
+            log("Historico: servicios aun no listos; se espera, "
+                    + "no se marca el canal como fallido");
+            return false;
+        }
+        if (syncInProgress) {
+            log("Historico: espera a que termine la sincronizacion "
+                    + "de hora");
+            return false;
+        }
+        if (historyGate.pendingDataType() >= 0) {
+            log("Historico: ya hay una peticion en curso");
+            return false;
+        }
         BluetoothGattCharacteristic c = chars.get(Protocol.COMMAND);
         if (!connected || c == null || gatt == null) {
             trace("historico data_type=" + dataType
@@ -1148,8 +1501,12 @@ public class BleManager {
             log("Historico: sin conexion o sin caracteristica command");
             return false;
         }
-        pendingHistoryDataType = dataType;
-        historyModeActive = true;
+        long token = historyGate.beginToken(dataType, syncInProgress);
+        if (token == 0) {
+            log("Historico: ya hay una peticion en curso");
+            return false;
+        }
+        final long historyToken = token;
         handler.removeCallbacks(historyWriteAfterPrepare);
         for (BluetoothGattCharacteristic ch : chars.values()) {
             String uuid = ch.getUuid().toString();
@@ -1164,7 +1521,7 @@ public class BleManager {
         BluetoothGattDescriptor cccd = c.getDescriptor(Protocol.CCCD);
         if (cccd == null) {
             trace("COMMAND sin CCCD 2902; espera 2 s y escribe igual");
-            scheduleHistoryWrite();
+            scheduleHistoryWrite(historyToken);
             return true;
         }
         int props = c.getProperties();
@@ -1178,33 +1535,50 @@ public class BleManager {
         op.value = value;
         op.label = "CCCD command (modo historico)";
         op.historyPrepare = true;
+        op.historyToken = historyToken;
+        op.historyDataType = dataType;
         enqueue(op);
         return true;
     }
 
-    private void scheduleHistoryWrite() {
+    private void scheduleHistoryWrite(final long token) {
         handler.removeCallbacks(historyWriteAfterPrepare);
         trace("CCCD command terminado; espera 2000 ms como la original");
-        handler.postDelayed(historyWriteAfterPrepare,
-                HistoryRequestLogic.WAIT_AFTER_CCCD_MS);
+        handler.postDelayed(new Runnable() {
+            public void run() {
+                if (historyGate.isCurrent(token)) {
+                    enqueueHistoryWrite(false, token);
+                }
+            }
+        }, HistoryRequestLogic.WAIT_AFTER_CCCD_MS);
     }
 
-    private void enqueueHistoryWrite(boolean fallbackNoResponse) {
+    private void enqueueHistoryWrite(boolean fallbackNoResponse,
+                                     long token) {
         BluetoothGattCharacteristic c = chars.get(Protocol.COMMAND);
-        if (!connected || c == null || pendingHistoryDataType < 0) {
-            trace("escritura historico cancelada: sin conexion/COMMAND");
+        int pending = historyGate.pendingDataType();
+        if (!historyGate.isCurrent(token)) {
+            trace("escritura historico de token viejo cancelada");
             return;
         }
-        byte[] b = HistoryRequestLogic.command(pendingHistoryDataType);
+        if (!connected || c == null || pending < 0) {
+            trace("escritura historico cancelada: sin conexion/COMMAND");
+            historyGate.writeFinished(token, false, true);
+            notifyHistoryWriteDone(pending, false);
+            return;
+        }
+        byte[] b = HistoryRequestLogic.command(pending);
         log("Pidiendo historico 168 h, data_type="
-                + pendingHistoryDataType + ": " + Protocol.hex(b));
+                + pending + ": " + Protocol.hex(b));
         Op op = new Op();
         op.kind = Op.WRITE;
         op.chr = c;
         op.value = b;
-        op.label = "historico data_type=" + pendingHistoryDataType
+        op.label = "historico data_type=" + pending
                 + (fallbackNoResponse ? " (respaldo sin respuesta)" : "");
         op.historyWrite = true;
+        op.historyToken = token;
+        op.historyDataType = pending;
         op.historyFallbackTried = fallbackNoResponse;
         op.writeTypeOverride = fallbackNoResponse
                 ? BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
@@ -1213,10 +1587,21 @@ public class BleManager {
     }
 
     /** Restaura en vivo tras la cola de historico (CCCD ya escritos). */
-    public void restoreLiveNotifications() {
-        if (!historyModeActive) return;
-        historyModeActive = false;
-        pendingHistoryDataType = -1;
+    public synchronized void restoreLiveNotifications() {
+        if (!historyGate.modeActive()) return;
+        // v4.6: invalida la op en vuelo: su callback tardio no
+        // libera una peticion nueva ni reintenta.
+        historyGate.invalidatePending();
+        historyGate.reset();
+        // v4.4: ninguna op de historico encolada sobrevive a la
+        // restauracion (su rafaga entraria en la siguiente cola).
+        java.util.Iterator<Op> it = queue.iterator();
+        while (it.hasNext()) {
+            Op queued = it.next();
+            if (queued.historyPrepare || queued.historyWrite) {
+                it.remove();
+            }
+        }
         handler.removeCallbacks(historyWriteAfterPrepare);
         if (gatt == null || !connected) {
             trace("restaurar en vivo: sin conexion");
@@ -1243,10 +1628,25 @@ public class BleManager {
 
     private final BluetoothGattCallback gattCallback = new BluetoothGattCallback() {
         @Override
-        public void onConnectionStateChange(BluetoothGatt g, int statusCode, int newState) {
+        public void onConnectionStateChange(final BluetoothGatt g,
+                final int statusCode, final int newState) {
+            if (!onMainThread()) {
+                handler.post(new Runnable() {
+                    public void run() {
+                        onConnectionStateChange(g, statusCode, newState);
+                    }
+                });
+                return;
+            }
+            if (!isCurrentSession(g)) {
+                trace("callback de conexion de sesion anterior ignorado");
+                return;
+            }
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 connected = true;
-                reconnectAttempt = 0;
+                // v4.7 (B3): NO resetear el contador al conectar:
+                // conectar y fallar al descubrir en bucle derrotaba
+                // el limite. Se resetea con servicios validados.
                 cancelReconnect();
                 log("Conectado (status " + statusCode + "), descubriendo servicios...");
                 status("Conectado, descubriendo servicios...");
@@ -1255,7 +1655,19 @@ public class BleManager {
                 // estacion y sobra para datos cada minuto e historico.
                 try { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED); }
                 catch (Exception ignored) {}
-                g.discoverServices();
+                armConnectTimeout(sessionGeneration,
+                        DISCOVER_TIMEOUT_MS, "descubrir servicios");
+                boolean discovering = false;
+                try { discovering = g.discoverServices(); }
+                catch (Exception ignored) {}
+                if (!discovering) {
+                    log("discoverServices no arranco; se cierra y "
+                            + "cuenta como intento");
+                    boolean reconnect = wantConnected;
+                    connected = false;
+                    closeGatt();
+                    if (reconnect) scheduleReconnect();
+                }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 boolean wasConnected = connected;
                 connected = false;
@@ -1271,8 +1683,17 @@ public class BleManager {
         }
 
         @Override
-        public void onReadRemoteRssi(BluetoothGatt g, int rssi,
-                                     int statusCode) {
+        public void onReadRemoteRssi(final BluetoothGatt g,
+                final int rssi, final int statusCode) {
+            if (!onMainThread()) {
+                handler.post(new Runnable() {
+                    public void run() {
+                        onReadRemoteRssi(g, rssi, statusCode);
+                    }
+                });
+                return;
+            }
+            if (!isCurrentSession(g)) return;
             trace("RSSI=" + rssi + " status=" + statusCode);
             if (statusCode != BluetoothGatt.GATT_SUCCESS) return;
             rssiLast = rssi;
@@ -1282,17 +1703,56 @@ public class BleManager {
         }
 
         @Override
-        public void onServicesDiscovered(BluetoothGatt g, int statusCode) {
+        public void onServicesDiscovered(final BluetoothGatt g,
+                final int statusCode) {
+            if (!onMainThread()) {
+                handler.post(new Runnable() {
+                    public void run() {
+                        onServicesDiscovered(g, statusCode);
+                    }
+                });
+                return;
+            }
+            if (!isCurrentSession(g) || !connected) {
+                trace("servicios de sesion anterior ignorados");
+                return;
+            }
             if (statusCode == BluetoothGatt.GATT_SUCCESS) {
                 onServicesReady(g);
             } else {
+                // v4.6: sesion zombi no: cerrar y reconectar o
+                // estado terminal claro.
                 log("Fallo al descubrir servicios, status " + statusCode);
+                boolean reconnect = wantConnected;
+                connected = false;
+                closeGatt();
+                if (reconnect) {
+                    status("Fallo al descubrir servicios; "
+                            + "reconectando…");
+                    scheduleReconnect();
+                } else {
+                    status("Fallo al descubrir servicios; "
+                            + "desconectado");
+                }
             }
         }
 
         @Override
-        public void onCharacteristicRead(BluetoothGatt g, BluetoothGattCharacteristic c,
-                                         byte[] value, int statusCode) {
+        public void onCharacteristicRead(final BluetoothGatt g,
+                final BluetoothGattCharacteristic c,
+                final byte[] value, final int statusCode) {
+            if (!onMainThread()) {
+                handler.post(new Runnable() {
+                    public void run() {
+                        onCharacteristicRead(g, c, value, statusCode);
+                    }
+                });
+                return;
+            }
+            if (!isCurrentSession(g)) {
+                trace("callback de sesion anterior ignorado");
+                return;
+            }
             Op op = currentOp;
             boolean matches = op != null && op.kind == Op.READ
                     && op.chr != null && op.chr.getUuid().equals(c.getUuid());
@@ -1313,14 +1773,40 @@ public class BleManager {
         }
 
         @Override
-        public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic c,
-                                            byte[] value) {
+        public void onCharacteristicChanged(final BluetoothGatt g,
+                final BluetoothGattCharacteristic c,
+                final byte[] value) {
+            if (!onMainThread()) {
+                handler.post(new Runnable() {
+                    public void run() {
+                        onCharacteristicChanged(g, c, value);
+                    }
+                });
+                return;
+            }
+            if (!isCurrentSession(g) || !connected) {
+                trace("trama de sesion anterior ignorada");
+                return;
+            }
             if (value != null) deliver(c.getUuid(), value);
         }
 
         @Override
-        public void onCharacteristicWrite(BluetoothGatt g, BluetoothGattCharacteristic c,
-                                          int statusCode) {
+        public void onCharacteristicWrite(final BluetoothGatt g,
+                final BluetoothGattCharacteristic c,
+                final int statusCode) {
+            if (!onMainThread()) {
+                handler.post(new Runnable() {
+                    public void run() {
+                        onCharacteristicWrite(g, c, statusCode);
+                    }
+                });
+                return;
+            }
+            if (!isCurrentSession(g)) {
+                trace("callback de sesion anterior ignorado");
+                return;
+            }
             Op op = currentOp;
             boolean matches = op != null && op.kind == Op.WRITE
                     && op.chr != null && op.chr.getUuid().equals(c.getUuid());
@@ -1334,21 +1820,46 @@ public class BleManager {
                     + " status=" + statusCode + " coincide=" + matches
                     + " etiqueta=" + label);
             log("Escritura " + label + ": " + (ok ? "OK" : "fallo status " + statusCode));
+            long histToken = matches ? op.historyToken : 0;
+            int histDataType = matches ? op.historyDataType : -1;
+            long histWriteAt = matches ? op.writeStartedAtMs : 0;
             if (matches) finishOp(op, "write");
-            if (wasHistoryWrite && !ok && !historyFallbackTried) {
+            if (wasHistoryWrite
+                    && historyGate.writeFinished(histToken, ok,
+                            historyFallbackTried)) {
                 trace("historico con respuesta rechazado; respaldo sin respuesta");
-                enqueueHistoryWrite(true);
+                enqueueHistoryWrite(true, histToken);
             } else {
+                if (wasHistoryWrite
+                        && historyGate.pendingToken() == 0) {
+                    notifyHistoryWriteDone(histDataType, ok,
+                            histWriteAt);
+                }
                 handler.post(new Runnable() {
-                    public void run() { listener.onWriteDone(label, ok); }
+                    public void run() {
+                        if (!shutdown) listener.onWriteDone(label, ok);
+                    }
                 });
             }
             if (wasSyncWrite) onSyncWriteDone(ok, true);
         }
 
         @Override
-        public void onDescriptorWrite(BluetoothGatt g, BluetoothGattDescriptor d,
-                                      int statusCode) {
+        public void onDescriptorWrite(final BluetoothGatt g,
+                final BluetoothGattDescriptor d,
+                final int statusCode) {
+            if (!onMainThread()) {
+                handler.post(new Runnable() {
+                    public void run() {
+                        onDescriptorWrite(g, d, statusCode);
+                    }
+                });
+                return;
+            }
+            if (!isCurrentSession(g)) {
+                trace("callback de sesion anterior ignorado");
+                return;
+            }
             Op op = currentOp;
             boolean matches = op != null && op.kind == Op.DESCRIPTOR
                     && op.desc != null
@@ -1356,7 +1867,9 @@ public class BleManager {
                             .equals(d.getCharacteristic().getUuid())
                     && op.desc.getUuid().equals(d.getUuid());
             boolean wasSyncSubscribe = matches && op.syncSubscribe;
-            boolean wasHistoryPrepare = matches && op.historyPrepare;
+            boolean wasHistoryPrepare = matches && op.historyPrepare
+                    && historyGate.isCurrent(op.historyToken);
+            long histToken = matches ? op.historyToken : 0;
             trace("callback descriptor "
                     + Protocol.shortUuid(d.getCharacteristic().getUuid())
                     + "/" + Protocol.shortUuid(d.getUuid())
@@ -1366,7 +1879,7 @@ public class BleManager {
                         + " status " + statusCode);
             }
             if (matches) finishOp(op, "descriptor");
-            if (wasHistoryPrepare) scheduleHistoryWrite();
+            if (wasHistoryPrepare) scheduleHistoryWrite(histToken);
             if (wasSyncSubscribe && syncPhase != SYNC_IDLE) {
                 log("Sincronizar hora: suscrito a indicaciones de settings, "
                         + "esperando la configuracion actual (6 s)...");
@@ -1375,7 +1888,8 @@ public class BleManager {
         }
     };
 
-    private void deliver(final UUID uuid, final byte[] value) {
+    private synchronized void deliver(final UUID uuid, final byte[] value) {
+        final int generation = sessionGeneration;
         final byte[] copy = value.clone();
         if (uuid.equals(Protocol.COMMAND) || uuid.equals(Protocol.LOGGER)) {
             long now = System.currentTimeMillis();
@@ -1392,12 +1906,21 @@ public class BleManager {
                     + " sequence=" + sequence
                     + " deltaMs=" + delta
                     + " hex=" + Protocol.hex(copy));
-        } else if (historyModeActive) {
+        } else if (historyGate.modeActive()) {
             trace("trama no historico durante descarga "
                     + Protocol.shortUuid(uuid) + " len=" + copy.length);
         }
         handler.post(new Runnable() {
             public void run() {
+                // v4.4: si entre el callback y este hilo hubo
+                // desconexion/reconexion, la trama es de la sesion
+                // anterior: no se entrega como lectura actual.
+                if (shutdown || generation != sessionGeneration
+                        || !connected) {
+                    trace("trama atrasada de sesion anterior "
+                            + "descartada al entregar");
+                    return;
+                }
                 if (uuid.equals(Protocol.SETTINGS)) onSettingsIndication(copy);
                 listener.onFrame(uuid, copy);
                 if (uuid.equals(Protocol.COMMAND) || uuid.equals(Protocol.LOGGER)) {

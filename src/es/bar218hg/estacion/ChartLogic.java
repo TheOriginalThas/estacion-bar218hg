@@ -46,16 +46,17 @@ public class ChartLogic {
         if (deltaMin <= 20) return false;      // en vivo: 1 min, tolera 20
         if (deltaMin > 180) return true;       // >3 h: hueco siempre
         if (prevDelta <= 0 && nextDelta <= 0) {
-            // Solo dos muestras: unir si el salto cabe en la cadencia
-            // horaria con una hora perdida como mucho.
-            return deltaMin > 120;
+            // Solo dos muestras: la cadencia horaria es 60 min;
+            // 90 ya es hueco (v4.6, sin escalar por el vecino).
+            return deltaMin > 90;
         }
-        // Cadencia local: la mayor de las vecinas, porque en la
-        // transicion historico->en vivo un lado va cada hora y el otro
-        // cada minuto, y el salto de 60 min es la cadencia horaria.
-        // Si ambos lados van cada minuto, 21 min ya es hueco.
+        // v4.6: el hueco no escala con el vecino. Antes un salto
+        // de 150 min rodeado de cadencia horaria se unia como si
+        // no faltara nada. Tope fijo: cadencia horaria (60) con
+        // margen hasta 90; en vivo (1 min) 21 ya es hueco.
         long neighbour = Math.max(prevDelta, nextDelta);
-        return deltaMin > Math.max(20, neighbour * 2.5);
+        long limit = Math.max(20, Math.min(90, neighbour * 3 / 2));
+        return deltaMin > limit;
     }
 
     /**
@@ -90,6 +91,9 @@ public class ChartLogic {
         for (int k = 0; k < valid; k++) {
             int i = idx[k];
             float v = values[i];
+            // v4.6: muestra fuera de ventana no entra ni escala
+            // pegada al borde.
+            if (tMin[i] < viewStart || tMin[i] > viewEnd) continue;
             int c = (int) ((tMin[i] - viewStart) / span * cols);
             if (c < 0) c = 0;
             if (c >= cols) c = cols - 1;
@@ -132,6 +136,18 @@ public class ChartLogic {
      * lista filled? Solo si entre medias no hay marca de hueco real.
      * Las columnas vacias entre medias NO cortan (ese era el fallo).
      */
+    /**
+     * ¿Reaplicar el rango al llegar datos nuevos? (v4.7, L5)
+     * «Todo» (rangeMinutes<=0) tambien sigue a los datos si el
+     * usuario no ha movido la ventana a mano; antes quedaba
+     * congelado en el primer setData.
+     */
+    public static boolean shouldReapplyRange(double rangeMinutes,
+                                             boolean userMovedWindow,
+                                             boolean windowSet) {
+        return !windowSet || !userMovedWindow;
+    }
+
     public static boolean joinsPrevious(Columns r, int j) {
         if (j <= 0 || j >= r.filledCount) return false;
         int from = r.filled[j - 1];

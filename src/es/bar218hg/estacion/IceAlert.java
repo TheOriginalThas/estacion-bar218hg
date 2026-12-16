@@ -33,12 +33,24 @@ public final class IceAlert {
 
     /** Motivo breve para la banda: «Exterior 1,2 °C · rocío -0,6 °C · escarcha». */
     public static String reason(double extTemp, double dew) {
+        return reason(false, extTemp, dew);
+    }
+
+    /** Motivo veraz con histéresis (v4.6): entre 3,0 y 3,5 °C la
+     *  banda se mantiene, y el motivo lo dice en vez de afirmar
+     *  escarcha con 3,4 °C. */
+    public static String reason(boolean previous, double extTemp,
+                                double dew) {
         StringBuilder sb = new StringBuilder("Exterior ");
         sb.append(fmt1(extTemp)).append(" °C");
         if (!Double.isNaN(dew)) {
             sb.append(" · rocío ").append(fmt1(dew)).append(" °C");
         }
-        sb.append(extTemp <= 0.0 ? " · helada" : " · escarcha");
+        if (previous && extTemp > 3.0 && extTemp <= 3.5) {
+            sb.append(" · se mantiene por histéresis (apaga >3,5 °C)");
+        } else {
+            sb.append(extTemp <= 0.0 ? " · helada" : " · escarcha");
+        }
         return sb.toString();
     }
 

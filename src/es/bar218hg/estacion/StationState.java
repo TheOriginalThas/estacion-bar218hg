@@ -36,6 +36,7 @@ public class StationState {
     // Estandar
     public String model, firmware, hardware, manufacturer;
     public int batteryLevel = -1;
+    public long batteryAt = 0;
 
     // Min/max pendientes de la trama tipo 2, por grupo (base 0/4/8)
     private final float[][] pending = new float[3][12]; // tMax0,tMin0,... hMin2,hMax3,hMin3
@@ -43,6 +44,30 @@ public class StationState {
 
     public StationState() {
         for (int i = 0; i < slots.length; i++) slots[i] = new Slot();
+    }
+
+    /** v4.4: limpiar todo al cambiar de sesion/estacion, para no
+     *  reaplicar min/max ni datos de la sesion anterior. */
+    public void reset() {
+        for (int i = 0; i < slots.length; i++) slots[i] = new Slot();
+        pressure = Float.NaN;
+        pressureCorrLe = Float.NaN;
+        pressureCorrBe = Float.NaN;
+        altitude = Integer.MIN_VALUE;
+        forecast = -1;
+        pressureAt = 0;
+        indoorCaps = -1;
+        registeredMask = 0;
+        linkMask = 0;
+        batteryMask = 0;
+        deviceInfoAt = 0;
+        model = firmware = hardware = manufacturer = null;
+        batteryLevel = -1;
+        batteryAt = 0;
+        for (int g = 0; g < pending.length; g++) {
+            java.util.Arrays.fill(pending[g], Float.NaN);
+            pendingValid[g] = false;
+        }
     }
 
     public boolean mainBatteryLow() {
@@ -61,6 +86,30 @@ public class StationState {
         return (linkMask & (1 << (channel - 1))) != 0;
     }
 
+    /** Caducidad en vivo (v4.7): >15 min = sin dato reciente. */
+    public static final long RECENT_MS = 15L * 60000L;
+
+    /**
+     * Dato reciente de verdad: hay valor, llego hace <=15 min y la
+     * estacion no lo marca sin enlace (sensorStale). Antes hielo,
+     * prevision y cabecera ignoraban sensorStale y usaban 10 min.
+     */
+    public boolean sensorRecent(int channel, long nowMs) {
+        if (channel < 0 || channel >= slots.length) return false;
+        Slot s = slots[channel];
+        return s.hasData() && s.updatedAt > 0
+                && nowMs - s.updatedAt <= RECENT_MS
+                && nowMs >= s.updatedAt
+                && !sensorStale(channel);
+    }
+
+    /** Presion reciente de verdad (<=15 min). */
+    public boolean pressureRecent(long nowMs) {
+        return !Float.isNaN(pressure) && pressureAt > 0
+                && nowMs - pressureAt <= RECENT_MS
+                && nowMs >= pressureAt;
+    }
+
     public boolean sensorBatteryLow(int channel) {
         if (channel < 1 || channel > 10) return false;
         return (batteryMask & (1 << (channel - 1))) != 0;
@@ -75,7 +124,9 @@ public class StationState {
         if (uuid.equals(Protocol.TH_CH4_7)) return onTh(4, b);
         if (uuid.equals(Protocol.TH_CH8_11)) return onTh(8, b);
         if (uuid.equals(Protocol.BATTERY) && b.length >= 1) {
-            batteryLevel = b[0] & 0xFF;
+            int v = b[0] & 0xFF;
+            batteryLevel = v <= 100 ? v : -1;
+            batteryAt = System.currentTimeMillis();
             return true;
         }
         return false;
@@ -98,7 +149,9 @@ public class StationState {
         pressureCorrBe = Protocol.decodePressureBe(b, 2);
         altitude = Protocol.i16le(b, 4);
         forecast = b[6] & 0xFF;
-        pressureAt = System.currentTimeMillis();
+        if (!Float.isNaN(pressure)) {
+            pressureAt = System.currentTimeMillis();
+        }
         return true;
     }
 
@@ -127,7 +180,9 @@ public class StationState {
                 Slot s = slots[base + i];
                 s.temp = Protocol.decodeTemp(b, 1 + i * 2);
                 s.hum = Protocol.decodeHum(b, 9 + i);
-                s.updatedAt = now;
+                if (!Float.isNaN(s.temp) || !Float.isNaN(s.hum)) {
+                    s.updatedAt = now;
+                }
             }
             // Humedad min/max parcial en esta trama
             slots[base].hMax = Protocol.decodeHum(b, 15);

@@ -66,6 +66,34 @@ public class ChartView extends View {
     private double viewEnd;
     private double rangeMinutes; // rango elegido; <=0 = todo
     private boolean windowSet = false;
+    // v4.6: Dia/Semana siguen a «ahora» con datos nuevos salvo
+    // que el usuario haya movido/ampliado la ventana a mano.
+    private boolean userMovedWindow = false;
+    // v4.7 (L4): cache por ventana+series. onDraw/notifyStats ya
+    // no recorren O(visibles) por frame: rango Y, columnas por
+    // serie y estadisticas se calculan una vez por clave.
+    private String cacheKey = null;
+    private final List<ChartLogic.Columns> cachedColumns =
+            new ArrayList<ChartLogic.Columns>();
+    private float cachedYMin, cachedYMax;
+    private boolean cachedHasY = false;
+    private String cachedStats = null;
+    private String cachedStatsKey = null;
+
+    private String windowKey(int cols) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(viewStart).append('/').append(viewEnd)
+                .append('/').append(cols);
+        for (Series ser : series) {
+            sb.append('|').append(System.identityHashCode(ser.tMin))
+                    .append(':').append(ser.n)
+                    .append(':').append(ser.n > 0 ? ser.tMin[0] : 0)
+                    .append(':').append(ser.n > 0
+                            ? ser.tMin[ser.n - 1] : 0)
+                    .append(':').append(ser.label);
+        }
+        return sb.toString();
+    }
 
     private final ScaleGestureDetector scaler;
     private final GestureDetector gestures;
@@ -84,6 +112,7 @@ public class ChartView extends View {
                         viewStart = focus - newSpan * d.getFocusX() / Math.max(1, getWidth());
                         viewEnd = viewStart + newSpan;
                         windowSet = true;
+                        userMovedWindow = true;
                         invalidate();
                         notifyStats();
                         return true;
@@ -109,7 +138,14 @@ public class ChartView extends View {
         this.title = title;
         series.clear();
         if (s != null) series.addAll(s);
-        if (!windowSet) applyRange();
+        if (ChartLogic.shouldReapplyRange(rangeMinutes,
+                userMovedWindow, windowSet)) {
+            // Avanza con los datos nuevos, tambien en «Todo»
+            // (v4.7: antes Todo quedaba congelado).
+            applyRange();
+        }
+        cacheKey = null;
+        cachedStatsKey = null;
         invalidate();
         notifyStats();
     }
@@ -117,12 +153,14 @@ public class ChartView extends View {
     /** spanMinutes <= 0 significa todo el archivo. */
     public void setRange(double spanMinutes) {
         rangeMinutes = spanMinutes;
+        userMovedWindow = false;
         applyRange();
         invalidate();
         notifyStats();
     }
 
     private void applyRange() {
+        userMovedWindow = false;
         long nowMin = System.currentTimeMillis() / 60000;
         if (rangeMinutes > 0) {
             viewEnd = nowMin;
@@ -165,6 +203,7 @@ public class ChartView extends View {
                 if (dragging && e.getPointerCount() == 1 && !scaler.isInProgress()) {
                     double span = viewEnd - viewStart;
                     double dxMin = (lastX - e.getX()) * span / Math.max(1, getWidth());
+                    if (dxMin != 0) userMovedWindow = true;
                     viewStart += dxMin;
                     viewEnd += dxMin;
                     invalidate();
@@ -203,7 +242,8 @@ public class ChartView extends View {
 
     /** Ventana visible, para conservarla si la actividad se recrea. */
     public double[] windowState() {
-        return new double[]{viewStart, viewEnd, rangeMinutes, windowSet ? 1 : 0};
+        return new double[]{viewStart, viewEnd, rangeMinutes,
+                windowSet ? 1 : 0, userMovedWindow ? 1 : 0};
     }
 
     public void restoreWindow(double[] st) {
@@ -212,8 +252,25 @@ public class ChartView extends View {
         viewEnd = st[1];
         rangeMinutes = st[2];
         windowSet = true;
+        userMovedWindow = st.length >= 5 ? st[4] != 0
+                : !(rangeMinutes > 0
+                        && Math.abs(viewEnd
+                                - System.currentTimeMillis()
+                                        / 60000) <= 5);
+        cacheKey = null;
+        cachedStatsKey = null;
         invalidate();
         notifyStats();
+    }
+
+    private int upperBound(Series s, double t) {
+        int lo = 0, hi = s.n;
+        while (lo < hi) {
+            int mid = (lo + hi) / 2;
+            if (s.tMin[mid] <= t) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
     }
 
     private int lowerBound(Series s, double t) {
@@ -253,29 +310,56 @@ public class ChartView extends View {
         }
         canvas.drawText(title, 8 * density, 20 * density, paint);
 
-        // Rango Y comun a las series visibles
-        float yMin = Float.MAX_VALUE, yMax = -Float.MAX_VALUE;
-        for (Series s : series) {
-            int from = Math.max(0, lowerBound(s, viewStart) - 1);
-            int to = Math.min(s.n, lowerBound(s, viewEnd) + 1);
-            for (int i = from; i < to; i++) {
-                float v = s.values[i];
-                if (Float.isNaN(v)) continue;
-                if (v < yMin) yMin = v;
-                if (v > yMax) yMax = v;
+        // Rango Y comun y columnas, cacheados por ventana (v4.7).
+        int cols = Math.max(1, (int) (right - left));
+        String key = windowKey(cols);
+        float yMin, yMax;
+        if (key.equals(cacheKey)) {
+            yMin = cachedYMin;
+            yMax = cachedYMax;
+            if (!cachedHasY) {
+                paint.setColor(Color.rgb(165, 182, 210));
+                paint.setTextSize(15 * density);
+                canvas.drawText("Sin datos en este rango", left + 8,
+                        (top + bottom) / 2, paint);
+                drawXAxis(canvas, left, right, top, bottom, density);
+                return;
             }
+        } else {
+            yMin = Float.MAX_VALUE;
+            yMax = -Float.MAX_VALUE;
+            cachedColumns.clear();
+            for (Series s : series) {
+                int from = lowerBound(s, viewStart);
+                int to = upperBound(s, viewEnd);
+                for (int i = from; i < to; i++) {
+                    float v = s.values[i];
+                    if (Float.isNaN(v)) continue;
+                    if (v < yMin) yMin = v;
+                    if (v > yMax) yMax = v;
+                }
+                cachedColumns.add(ChartLogic.columnize(s.tMin,
+                        s.values, from, to, viewStart, viewEnd, cols));
+            }
+            cachedHasY = yMin != Float.MAX_VALUE;
+            if (cachedHasY) {
+                if (yMax - yMin < 1f) { yMax += 0.5f; yMin -= 0.5f; }
+                double step0 = niceStep((yMax - yMin) / 5.0);
+                yMin = (float) (Math.floor(yMin / step0) * step0);
+                yMax = (float) (Math.ceil(yMax / step0) * step0);
+            }
+            cachedYMin = yMin;
+            cachedYMax = yMax;
+            cacheKey = key;
         }
-        if (yMin == Float.MAX_VALUE) {
+        if (!cachedHasY) {
             paint.setColor(Color.rgb(165, 182, 210));
             paint.setTextSize(15 * density);
             canvas.drawText("Sin datos en este rango", left + 8, (top + bottom) / 2, paint);
             drawXAxis(canvas, left, right, top, bottom, density);
             return;
         }
-        if (yMax - yMin < 1f) { yMax += 0.5f; yMin -= 0.5f; }
         double yStep = niceStep((yMax - yMin) / 5.0);
-        yMin = (float) (Math.floor(yMin / yStep) * yStep);
-        yMax = (float) (Math.ceil(yMax / yStep) * yStep);
 
         // Rejilla horizontal + etiquetas Y
         paint.setTextSize(11 * density);
@@ -291,9 +375,12 @@ public class ChartView extends View {
         }
         drawXAxis(canvas, left, right, top, bottom, density);
 
-        int cols = Math.max(1, (int) (right - left));
-        for (Series s : series) drawSeries(canvas, s, left, right, top, bottom,
-                yMin, yMax, cols, density);
+        for (int i = 0; i < series.size(); i++) {
+            drawSeries(canvas, series.get(i),
+                    i < cachedColumns.size()
+                            ? cachedColumns.get(i) : null,
+                    left, right, top, bottom, yMin, yMax, density);
+        }
 
         // Leyenda con el color de cada serie, en filas si no cabe.
         // v3.8: nombre largo recortado con «…» a un ancho máximo y
@@ -361,18 +448,14 @@ public class ChartView extends View {
         return Math.min(rows, MAX_LEGEND_ROWS);
     }
 
-    private void drawSeries(Canvas canvas, Series s, float left, float right,
-                            float top, float bottom, float yMin, float yMax,
-                            int cols, float density) {
-        int from = Math.max(0, lowerBound(s, viewStart) - 1);
-        int to = Math.min(s.n, lowerBound(s, viewEnd) + 1);
-        if (to - from < 1) return;
-        // Resumen por columna y huecos reales: ChartLogic (probado con
-        // tests sinteticos). Las columnas vacias entre muestras NO
-        // cortan la linea; solo corta un hueco real sin datos.
-        ChartLogic.Columns r = ChartLogic.columnize(s.tMin, s.values,
-                from, to, viewStart, viewEnd, cols);
-        if (r.filledCount == 0) return;
+    private void drawSeries(Canvas canvas, Series s,
+                            ChartLogic.Columns r, float left,
+                            float right, float top, float bottom,
+                            float yMin, float yMax, float density) {
+        // Columnas cacheadas por ventana (v4.7); huecos reales:
+        // ChartLogic. Las columnas vacias entre muestras NO cortan
+        // la linea; solo corta un hueco real sin datos.
+        if (r == null || r.filledCount == 0) return;
 
         // Banda min-max uniendo las columnas con datos de cada segmento
         paint.setStyle(Paint.Style.FILL);
@@ -512,14 +595,20 @@ public class ChartView extends View {
 
     private void notifyStats() {
         if (listener == null) return;
+        String statsKey = windowKey(0);
+        if (statsKey.equals(cachedStatsKey)
+                && cachedStats != null) {
+            listener.onViewChanged(cachedStats);
+            return;
+        }
         StringBuilder sb = new StringBuilder();
         SimpleDateFormat f = new SimpleDateFormat("dd/MM/yyyy HH:mm", new Locale("es", "ES"));
         sb.append(HistoryUi.viewerStatsRangeText(
                 f.format(new Date((long) viewStart * 60000L)),
                 f.format(new Date((long) viewEnd * 60000L))));
         for (Series s : series) {
-            int from = Math.max(0, lowerBound(s, viewStart));
-            int to = Math.min(s.n, lowerBound(s, viewEnd));
+            int from = lowerBound(s, viewStart);
+            int to = upperBound(s, viewEnd);
             float min = Float.MAX_VALUE, max = -Float.MAX_VALUE;
             double sum = 0;
             int cnt = 0;
@@ -535,7 +624,9 @@ public class ChartView extends View {
                     s.label, cnt > 0, min, max,
                     cnt > 0 ? sum / cnt : 0, s.unit, cnt));
         }
-        listener.onViewChanged(sb.toString());
+        cachedStats = sb.toString();
+        cachedStatsKey = statsKey;
+        listener.onViewChanged(cachedStats);
     }
 
 }

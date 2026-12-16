@@ -4,7 +4,7 @@ package es.bar218hg.estacion;
  * Decisiones puras de completitud/reintento de la descarga de
  * historico (v3.11), sin Android para poder probarlas.
  *
- * Un fallo observado en una captura: Interior, Exterior,
+ * El fallo de la captura del 14/12/2026: Interior, Exterior,
  * Dormitorio y presion se cortaban a la vez y solo entraba el tramo
  * reciente (T/H desde ~17:00, presion desde antes, como corresponde
  * a una trama de 8 h frente a una de 5 h). Eso es una descarga
@@ -22,6 +22,25 @@ public final class HistoryDownloadLogic {
 
     /** Intentos por canal antes de avisar de incompleto. */
     public static final int MAX_ATTEMPTS = 3;
+
+    /**
+     * v4.7 (B1): reintentos SIN escritura probada acotados. Antes
+     * una escritura siempre rechazada (o requestHistory false por
+     * servicios/sync) reintentaba para siempre sin quemar intento:
+     * cola eterna sin aviso. Con escritura probada manda
+     * MAX_ATTEMPTS; sin ella, este tope.
+     */
+    public static final int MAX_UNPROVEN_RETRIES = 5;
+    /** Esperas de cola a servicios listos (x2 s) acotadas. */
+    public static final int MAX_QUEUE_WAITS = 15;
+
+    public static boolean unprovenRetryAllowed(int unprovenRetries) {
+        return unprovenRetries < MAX_UNPROVEN_RETRIES;
+    }
+
+    public static boolean queueWaitAllowed(int waits) {
+        return waits < MAX_QUEUE_WAITS;
+    }
 
     /** ¿Reintentar este canal conservando lo ya recibido? */
     public static boolean shouldRetry(boolean complete, int attempt,

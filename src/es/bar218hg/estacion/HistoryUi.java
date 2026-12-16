@@ -15,6 +15,39 @@ public class HistoryUi {
     /** Selección «Todos»: interior+presión y sensores registrados. */
     public static final int ALL = -1;
 
+    /** Acota un texto de diagnostico (v4.7, M5). */
+    public static String capText(String text, int maxChars) {
+        if (text == null) return null;
+        if (maxChars <= 0 || text.length() <= maxChars) return text;
+        return text.substring(0, maxChars)
+                + "\n… (diagnóstico acotado a " + maxChars
+                + " caracteres)";
+    }
+
+    /**
+     * Deduplica lineas consecutivas iguales del registro con
+     * contador «(xN)» (v4.7, M5): un fallo repetido no hace
+     * crecer el diagnostico sin limite.
+     */
+    public static java.util.List<String> dedupeConsecutive(
+            java.util.List<String> lines) {
+        java.util.List<String> out =
+                new java.util.ArrayList<String>();
+        String prev = null;
+        int count = 0;
+        for (String line : lines) {
+            if (line != null && line.equals(prev)) {
+                count++;
+                out.set(out.size() - 1, line + " (x" + count + ")");
+            } else {
+                out.add(line);
+                prev = line;
+                count = 1;
+            }
+        }
+        return out;
+    }
+
     /**
      * Canales que se enseñan en el selector de descarga (v3.16,
      * el usuario: «no mostrar los canales sin datos»): interior siempre
@@ -131,6 +164,28 @@ public class HistoryUi {
     public static String resultText(String names, boolean all,
                                     int newData, int already,
                                     int conflicts, String failedNames) {
+        return resultText(names, all, newData, already, conflicts,
+                failedNames, null);
+    }
+
+    /** v4.6: sin nombres completos no hay ✓; una cola solo
+     *  incompleta se anuncia como incompleta, no como exito con
+     *  el nombre vacio. */
+    public static String resultText(String names, boolean all,
+                                    int newData, int already,
+                                    int conflicts, String failedNames,
+                                    String incompleteNames) {
+        boolean hasNames = names != null && names.length() > 0;
+        boolean hasIncomplete = incompleteNames != null
+                && incompleteNames.length() > 0;
+        if (!hasNames && hasIncomplete) {
+            return "⚠ Histórico INCOMPLETO de " + incompleteNames
+                    + ": lo recibido se ha guardado, pero no se da "
+                    + "por descargado.";
+        }
+        if (!hasNames) {
+            return "No se descargó ningún canal completo.";
+        }
         StringBuilder sb = new StringBuilder();
         if (newData == 0 && already == 0 && conflicts == 0
                 && (failedNames == null || failedNames.length() == 0)) {
@@ -593,7 +648,8 @@ public class HistoryUi {
             return ALTITUDE_NONE;
         }
         double v = parseDecimal(text);
-        if (Double.isNaN(v) || v < -500 || v > 9000) {
+        // v4.6: rango plausible de una casa, no de un avion.
+        if (Double.isNaN(v) || v < -500 || v > 6000) {
             return ALTITUDE_INVALID;
         }
         return (int) Math.round(v);
