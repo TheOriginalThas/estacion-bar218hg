@@ -159,6 +159,17 @@ public class MainActivity extends Activity implements BleManager.Listener {
     private final java.util.Map<String, String> stationNames =
             new java.util.HashMap<String, String>();
     private Archive.Backup pendingBackup;
+    private Button linkImportedButton;
+    private Button pendingBackupButton;
+    // v4.3: exportar/importar/vincular fuera del hilo principal,
+    // con progreso y cancelacion en la exportacion.
+    private boolean archiveWorkActive = false;
+    private final java.util.concurrent.atomic.AtomicBoolean
+            archiveWorkCancelled =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private AlertDialog archiveWorkDialog;
+    private ProgressBar archiveWorkProgress;
+    private TextView archiveWorkText;
     private TextView diagView;
     private Button scanButton;
     private Button historyButton;
@@ -268,6 +279,8 @@ public class MainActivity extends Activity implements BleManager.Listener {
     private long historyRequestAtMs = 0;
     private long historyLastFrameAtMs = 0;
     private final List<String> queueIncomplete = new ArrayList<String>();
+    // v4.3: recibido pero no guardado (fallo de almacenamiento).
+    private final List<String> queueUnsaved = new ArrayList<String>();
     private final StringBuilder queueDiagnostics = new StringBuilder();
     private String lastDownloadDetail = null;
     private String clockDiagnosticText = "reloj de la estación: sin comprobar en esta conexión";
@@ -1560,7 +1573,12 @@ public class MainActivity extends Activity implements BleManager.Listener {
         buildEditorEntry(hist);
 
         // ---------- Pestana Ajustes ----------
-        TextView versionView = text("Versión 3.28", 16, true);
+        String versionName = "4.3";
+        try {
+            versionName = getPackageManager().getPackageInfo(
+                    getPackageName(), 0).versionName;
+        } catch (Exception ignored) {}
+        TextView versionView = text("Versión " + versionName, 16, true);
         versionView.setTextColor(IconView.CORNFLOWER);
         versionView.setPadding(dp(2), dp(10), dp(2), dp(2));
         settings.addView(versionView);
@@ -1697,7 +1715,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
             public void onClick(View v) {
                 // v4.2: con el historico vacio no se ofrece guardar:
                 // el ZIP resultante no se podria reabrir.
-                if (archive.totalSamples() == 0) {
+                if (!archive.hasSamples()) {
                     showMessage("Histórico vacío",
                             "Todavía no hay muestras archivadas; "
                             + "no hay nada que exportar.");
@@ -1724,6 +1742,36 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 + "las estaciones, para guardarla antes de actualizar y "
                 + "restaurarla después. Al importar puedes fusionar sin "
                 + "duplicar o sustituir (el archivo actual se aparta antes)."));
+        linkImportedButton = ghostButton("Vincular histórico importado",
+                new View.OnClickListener() {
+            public void onClick(View v) { showLinkImported(); }
+        });
+        linkImportedButton.setMinHeight(dp(54));
+        LinearLayout.LayoutParams linkLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        linkLp.setMargins(0, dp(4), 0, dp(4));
+        linkImportedButton.setLayoutParams(linkLp);
+        settings.addView(linkImportedButton);
+        settings.addView(hint("Al cambiar de móvil: une el histórico "
+                + "importado a la estación actual, sin compartir su "
+                + "dirección Bluetooth. Las lecturas nuevas seguirán "
+                + "en la misma serie."));
+        pendingBackupButton = ghostButton("Respaldo anterior pendiente",
+                new View.OnClickListener() {
+            public void onClick(View v) { offerPendingRestore(); }
+        });
+        pendingBackupButton.setMinHeight(dp(54));
+        LinearLayout.LayoutParams pendLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        pendLp.setMargins(0, dp(4), 0, dp(4));
+        pendingBackupButton.setLayoutParams(pendLp);
+        settings.addView(pendingBackupButton);
+        settings.addView(hint("Solo activo si una sustitución no pudo "
+                + "verificarse: restaurarlo o descartarlo con "
+                + "confirmación."));
+        refreshPendingBackupButton();
 
         settings.addView(section("Cómo funciona el histórico"));
         settings.addView(hint("En el visor de Histórico, los sensores a "
@@ -3676,6 +3724,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
         queueNames.clear();
         queueFailed.clear();
         queueIncomplete.clear();
+        queueUnsaved.clear();
         queueDiagnostics.setLength(0);
         queueDiagnostics.append("Descarga ")
                 .append(origin == DailyHistoryPolicy.ORIGIN_MANUAL
@@ -3776,6 +3825,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
         String names = HistoryUi.joinNames(queueNames);
         String failed = HistoryUi.joinNames(queueFailed);
         String incomplete = HistoryUi.joinNames(queueIncomplete);
+        String unsaved = HistoryUi.joinNames(queueUnsaved);
         ble.restoreLiveNotifications();
         queueDiagnostics.append(ble.historyTraceText());
         queueDiagnostics.append("Fin de cola: ")
@@ -3786,15 +3836,22 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 .append(names.length() == 0 ? "-" : names)
                 .append(" · incompletos: ")
                 .append(incomplete.length() == 0 ? "-" : incomplete)
+                .append(" · recibidos sin guardar: ")
+                .append(unsaved.length() == 0 ? "-" : unsaved)
                 .append(" · sin datos: ")
                 .append(failed.length() == 0 ? "-" : failed)
                 .append("\n");
         recordDownloadDetail(queueDiagnostics.toString());
-        updateDailyHistoryAttemptState(incomplete.length() > 0
-                ? DailyHistoryPolicy.STATE_INCOMPLETE
-                : queueNames.isEmpty()
+        // v4.3: completa solo si todo llego Y quedo guardado.
+        updateDailyHistoryAttemptState(
+                HistoryDownloadLogic.queueComplete(
+                        incomplete.length() > 0, failed.length() > 0,
+                        unsaved.length() > 0, !queueNames.isEmpty())
+                ? DailyHistoryPolicy.STATE_COMPLETE
+                : queueNames.isEmpty() && incomplete.length() == 0
+                        && unsaved.length() == 0
                 ? DailyHistoryPolicy.STATE_NO_DATA
-                : DailyHistoryPolicy.STATE_COMPLETE);
+                : DailyHistoryPolicy.STATE_INCOMPLETE);
         if (!queueNames.isEmpty() || !queueIncomplete.isEmpty()) {
             java.util.List<String> shown = new ArrayList<String>(queueNames);
             for (String n : queueIncomplete) {
@@ -3810,6 +3867,11 @@ public class MainActivity extends Activity implements BleManager.Listener {
                         + "de antes del cambio de pilas no se importaron "
                         + "por seguridad (reloj perdido).";
             }
+            if (unsaved.length() > 0) {
+                result += " " + HistoryUi.unsavedText(unsaved)
+                        + " No se reintentará automáticamente hoy; "
+                        + "otra vez solo con este botón.";
+            }
             if (incomplete.length() > 0) {
                 result += " " + HistoryUi.incompleteText(incomplete)
                         + " No se reintentará automáticamente hoy; "
@@ -3817,18 +3879,21 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 // v3.19: ni incompleta mantiene la sesión para
                 // siempre; a los 30 s desconecta (botón para
                 // reintentar, reconecta solo).
-            } else {
+            } else if (unsaved.length() == 0) {
                 result += " Hoy no se repetirá automáticamente; otra "
                         + "descarga, solo con este botón.";
             }
             setHistoryStatus(result,
-                    !failed.isEmpty() || incomplete.length() > 0);
+                    !failed.isEmpty() || incomplete.length() > 0
+                            || unsaved.length() > 0);
             onLog("Descarga de histórico terminada: " + names + "; "
                     + queueNew + " datos nuevos, " + queueAlready
                     + " ya estaban, " + queueConflicts
                     + " conflictos descartados"
                     + (incomplete.length() == 0 ? ""
                             : "; INCOMPLETA de " + incomplete)
+                    + (unsaved.length() == 0 ? ""
+                            : "; RECIBIDO SIN GUARDAR de " + unsaved)
                     + (failed.isEmpty() ? "" : "; sin datos de " + failed));
         } else if (!failed.isEmpty()) {
             setHistoryStatus("No llegó el histórico de " + failed
@@ -3865,12 +3930,18 @@ public class MainActivity extends Activity implements BleManager.Listener {
         // v3.11: salvar lo parcial ya recibido antes de cancelar;
         // antes se perdia el acumulador entero si se cortaba la
         // conexion a mitad de canal.
+        boolean partialSaved = true;
         if (historyActive && assembler != null
                 && (assembler.framesTh > 0
                         || assembler.framesPressure > 0)) {
-            mergeAssembler("interrumpida: " + why, false);
+            partialSaved = mergeAssembler("interrumpida: " + why, false);
             if (!queueIncomplete.contains(channelName(historyChannel))) {
                 queueIncomplete.add(channelName(historyChannel));
+            }
+            if (!partialSaved
+                    && !queueUnsaved.contains(
+                            channelName(historyChannel))) {
+                queueUnsaved.add(channelName(historyChannel));
             }
         }
         queueActive = false;
@@ -3890,11 +3961,13 @@ public class MainActivity extends Activity implements BleManager.Listener {
                     .append("\n");
             recordDownloadDetail(queueDiagnostics.toString());
             setHistoryStatus("Descarga interrumpida: " + why
-                    + ". Lo ya recibido se ha guardado, pero quedó "
-                    + "INCOMPLETA; no se reintentará automáticamente "
-                    + "hoy. Pulsa el botón para forzarla: si estás "
-                    + "desconectado, reconectará y descargará lo que "
-                    + "siga en la estación.", true);
+                    + (partialSaved
+                            ? ". Lo ya recibido se ha guardado, pero "
+                            : ". Lo ya recibido NO se pudo guardar y ")
+                    + "quedó INCOMPLETA; no se reintentará "
+                    + "automáticamente hoy. Pulsa el botón para "
+                    + "forzarla: si estás desconectado, reconectará "
+                    + "y descargará lo que siga en la estación.", true);
             onLog("Descarga de histórico interrumpida: " + why);
         }
         refreshHistoryChips();
@@ -4254,71 +4327,264 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 RANGE_NAMES.length);
     }
 
+    // ---- Trabajo de archivo en segundo plano (v4.3) ----
+
+    private boolean archiveWorkBusy() {
+        if (archiveWorkActive) {
+            toast("Ya hay un trabajo de archivo en curso; espera a "
+                    + "que termine.");
+            return true;
+        }
+        if (queueActive || historyActive) {
+            toast("Espera a que termine la descarga del histórico.");
+            return true;
+        }
+        return false;
+    }
+
+    private void showArchiveWork(String title, boolean cancellable) {
+        archiveWorkActive = true;
+        archiveWorkCancelled.set(false);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(24), dp(18), dp(24), dp(8));
+        archiveWorkText = text("Preparando…", 15, false);
+        box.addView(archiveWorkText);
+        archiveWorkProgress = new ProgressBar(this, null,
+                android.R.attr.progressBarStyleHorizontal);
+        archiveWorkProgress.setIndeterminate(true);
+        LinearLayout.LayoutParams pp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(18));
+        pp.setMargins(0, dp(14), 0, dp(6));
+        archiveWorkProgress.setLayoutParams(pp);
+        box.addView(archiveWorkProgress);
+        AlertDialog.Builder b = new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(box)
+                .setCancelable(false);
+        if (cancellable) {
+            b.setNegativeButton("Cancelar",
+                    new DialogInterface.OnClickListener() {
+                public void onClick(DialogInterface d, int w) {
+                    archiveWorkCancelled.set(true);
+                    if (archiveWorkText != null) {
+                        archiveWorkText.setText("Cancelando…");
+                    }
+                }
+            });
+        }
+        archiveWorkDialog = b.show();
+    }
+
+    private Archive.ExportListener exportListener() {
+        return new Archive.ExportListener() {
+            public boolean onProgress(final String phase,
+                                      final int done,
+                                      final int total) {
+                if (archiveWorkCancelled.get()) return false;
+                handler.post(new Runnable() {
+                    public void run() {
+                        if (archiveWorkProgress == null) return;
+                        archiveWorkProgress.setIndeterminate(total <= 0);
+                        if (total > 0) {
+                            archiveWorkProgress.setMax(total);
+                            archiveWorkProgress.setProgress(
+                                    Math.min(done, total));
+                        }
+                        if (archiveWorkText != null) {
+                            archiveWorkText.setText(phase + "… "
+                                    + (total > 0
+                                            ? done + " de " + total
+                                            : ""));
+                        }
+                    }
+                });
+                return !archiveWorkCancelled.get();
+            }
+        };
+    }
+
+    private void finishArchiveWork() {
+        archiveWorkActive = false;
+        if (archiveWorkDialog != null) {
+            archiveWorkDialog.dismiss();
+            archiveWorkDialog = null;
+        }
+        archiveWorkProgress = null;
+        archiveWorkText = null;
+        refreshPendingBackupButton();
+    }
+
+    private void refreshPendingBackupButton() {
+        if (pendingBackupButton == null || archive == null) return;
+        boolean pending = archive.pendingRestoreBackup() != null;
+        pendingBackupButton.setEnabled(pending);
+        pendingBackupButton.setAlpha(pending ? 1f : 0.45f);
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (resultCode != RESULT_OK || data == null || data.getData() == null) {
             return;
         }
+        final android.net.Uri uri = data.getData();
+        if (archiveWorkBusy()) return;
         if (requestCode == REQ_EXPORT) {
-            try {
-                java.io.OutputStream out =
-                        getContentResolver().openOutputStream(data.getData());
-                if (out == null) throw new Exception("destino no disponible");
-                int rows = archive.exportCsv(out,
-                        java.time.ZoneId.systemDefault(), stationNames,
-                        sensorNames);
-                out.close();
-                onLog("CSV exportado: " + rows + " muestras");
-                toast("CSV exportado: " + rows + " muestras.");
-            } catch (Exception e) {
-                onLog("Fallo al exportar CSV: " + e.getMessage());
-                showMessage("No se pudo exportar el CSV",
-                        "Motivo: " + e.getMessage());
-            }
+            showArchiveWork("Exportando CSV", true);
+            new Thread(new Runnable() {
+                public void run() {
+                    java.io.OutputStream out = null;
+                    try {
+                        out = getContentResolver().openOutputStream(uri);
+                        if (out == null) {
+                            throw new Exception("destino no disponible");
+                        }
+                        final int rows = archive.exportCsv(out,
+                                java.time.ZoneId.systemDefault(),
+                                stationNames, sensorNames,
+                                exportListener());
+                        out.flush();
+                        handler.post(new Runnable() {
+                            public void run() {
+                                finishArchiveWork();
+                                onLog("CSV exportado: " + rows
+                                        + " muestras");
+                                toast("CSV exportado: " + rows
+                                        + " muestras.");
+                            }
+                        });
+                    } catch (final Exception e) {
+                        final boolean cancelled =
+                                archiveWorkCancelled.get();
+                        handler.post(new Runnable() {
+                            public void run() {
+                                finishArchiveWork();
+                                onLog("Fallo al exportar CSV: "
+                                        + e.getMessage());
+                                showMessage(cancelled
+                                                ? "Exportación cancelada"
+                                                : "No se pudo exportar el CSV",
+                                        (cancelled
+                                                ? "El fichero destino "
+                                                        + "puede quedar "
+                                                        + "parcial; bórralo. "
+                                                : "")
+                                                + "Motivo: "
+                                                + e.getMessage());
+                            }
+                        });
+                    } finally {
+                        if (out != null) {
+                            try { out.close(); } catch (Exception ignored) {}
+                        }
+                    }
+                }
+            }, "exportar-csv").start();
         } else if (requestCode == REQ_BACKUP_EXPORT) {
-            try {
-                java.io.OutputStream out =
-                        getContentResolver().openOutputStream(data.getData());
-                if (out == null) throw new Exception("destino no disponible");
-                int series = archive.exportBackup(out, stationNames);
-                out.close();
-                onLog("Copia del archivo exportada: " + series + " series, "
-                        + archive.totalSamples() + " muestras");
-                toast("Copia exportada: " + series + " series, "
-                        + archive.totalSamples() + " muestras.");
-            } catch (Exception e) {
-                onLog("Fallo al exportar la copia: " + e.getMessage());
-                showMessage("No se pudo exportar la copia",
-                        "Motivo: " + e.getMessage());
-            }
+            showArchiveWork("Exportando copia", true);
+            new Thread(new Runnable() {
+                public void run() {
+                    java.io.OutputStream out = null;
+                    try {
+                        out = getContentResolver().openOutputStream(uri);
+                        if (out == null) {
+                            throw new Exception("destino no disponible");
+                        }
+                        final int series = archive.exportBackup(out,
+                                stationNames, exportListener());
+                        out.flush();
+                        final int samples = archive.totalSamples();
+                        handler.post(new Runnable() {
+                            public void run() {
+                                finishArchiveWork();
+                                onLog("Copia del archivo exportada: "
+                                        + series + " series, " + samples
+                                        + " muestras");
+                                toast("Copia exportada: " + series
+                                        + " series, " + samples
+                                        + " muestras.");
+                            }
+                        });
+                    } catch (final Exception e) {
+                        final boolean cancelled =
+                                archiveWorkCancelled.get();
+                        handler.post(new Runnable() {
+                            public void run() {
+                                finishArchiveWork();
+                                onLog("Fallo al exportar la copia: "
+                                        + e.getMessage());
+                                showMessage(cancelled
+                                                ? "Exportación cancelada"
+                                                : "No se pudo exportar la copia",
+                                        (cancelled
+                                                ? "El fichero destino "
+                                                        + "puede quedar "
+                                                        + "parcial; bórralo. "
+                                                : "")
+                                                + "Motivo: "
+                                                + e.getMessage());
+                            }
+                        });
+                    } finally {
+                        if (out != null) {
+                            try { out.close(); } catch (Exception ignored) {}
+                        }
+                    }
+                }
+            }, "exportar-copia").start();
         } else if (requestCode == REQ_BACKUP_IMPORT) {
-            try {
-                java.io.InputStream in =
-                        getContentResolver().openInputStream(data.getData());
-                if (in == null) throw new Exception("fichero no disponible");
-                // Validar entera antes de tocar el archivo actual
-                pendingBackup = archive.readBackup(in);
-                in.close();
-                confirmImport();
-            } catch (Exception e) {
-                pendingBackup = null;
-                onLog("Copia no válida, no se ha tocado el archivo: "
-                        + e.getMessage());
-                new AlertDialog.Builder(this)
-                        .setTitle("Copia no válida")
-                        .setMessage("No se ha importado nada y tu archivo "
-                                + "sigue intacto. Motivo: " + e.getMessage())
-                        .setPositiveButton("Entendido", null)
-                        .show();
-            }
+            showArchiveWork("Leyendo la copia", false);
+            new Thread(new Runnable() {
+                public void run() {
+                    java.io.InputStream in = null;
+                    try {
+                        in = getContentResolver().openInputStream(uri);
+                        if (in == null) {
+                            throw new Exception("fichero no disponible");
+                        }
+                        // Validar entera antes de tocar el archivo actual
+                        final Archive.Backup backup =
+                                archive.readBackup(in);
+                        handler.post(new Runnable() {
+                            public void run() {
+                                finishArchiveWork();
+                                pendingBackup = backup;
+                                confirmImport();
+                            }
+                        });
+                    } catch (final Exception e) {
+                        handler.post(new Runnable() {
+                            public void run() {
+                                finishArchiveWork();
+                                pendingBackup = null;
+                                onLog("Copia no válida, no se ha tocado "
+                                        + "el archivo: " + e.getMessage());
+                                new AlertDialog.Builder(MainActivity.this)
+                                        .setTitle("Copia no válida")
+                                        .setMessage("No se ha importado "
+                                                + "nada y tu archivo sigue "
+                                                + "intacto. Motivo: "
+                                                + e.getMessage())
+                                        .setPositiveButton("Entendido", null)
+                                        .show();
+                            }
+                        });
+                    } finally {
+                        if (in != null) {
+                            try { in.close(); } catch (Exception ignored) {}
+                        }
+                    }
+                }
+            }, "leer-copia").start();
         }
     }
 
     /**
-     * v4.1: si una sustitucion no pudo verificarse, el archivo
-     * anterior sigue apartado y se ofrece restaurarlo. Nunca se
-     * restaura solo ni se resucita un respaldo antiguo sin mas.
+     * v4.1/v4.3: si una sustitucion no pudo verificarse, el archivo
+     * anterior sigue apartado y se ofrece restaurarlo o descartarlo
+     * con confirmacion. Nunca se restaura solo ni se resucita un
+     * respaldo antiguo sin mas.
      */
     private void offerPendingRestore() {
         final String pending = archive.pendingRestoreBackup();
@@ -4330,24 +4596,92 @@ public class MainActivity extends Activity implements BleManager.Listener {
                         + "apartado dentro de la app. ¿Quieres "
                         + "restaurarlo?")
                 .setNegativeButton("Ahora no", null)
+                .setNeutralButton("Descartar el respaldo",
+                        new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        confirmDiscardPending();
+                    }
+                })
                 .setPositiveButton("Restaurarlo",
                         new DialogInterface.OnClickListener() {
                     public void onClick(DialogInterface d, int w) {
-                        if (archive.restorePendingBackup()) {
-                            toast("Archivo anterior restaurado "
-                                    + "y verificado.");
-                            onLog("Archivo anterior restaurado de "
-                                    + pending);
-                        } else {
-                            showMessage("No se pudo restaurar",
-                                    "El respaldo sigue conservado "
-                                    + "dentro de la app.");
-                            onLog("Restauracion del respaldo "
-                                    + "pendiente fallida");
-                        }
-                        refreshStationDropdown();
-                        refreshViewer();
-                        refreshLive();
+                        if (archiveWorkBusy()) return;
+                        showArchiveWork("Restaurando el respaldo", false);
+                        new Thread(new Runnable() {
+                            public void run() {
+                                final boolean ok =
+                                        archive.restorePendingBackup();
+                                handler.post(new Runnable() {
+                                    public void run() {
+                                        finishArchiveWork();
+                                        if (ok) {
+                                            toast("Archivo anterior "
+                                                    + "restaurado y "
+                                                    + "verificado.");
+                                            onLog("Archivo anterior "
+                                                    + "restaurado de "
+                                                    + pending);
+                                        } else {
+                                            showMessage("No se pudo restaurar",
+                                                    "El respaldo sigue "
+                                                            + "conservado "
+                                                            + "dentro de la "
+                                                            + "app.");
+                                            onLog("Restauracion del "
+                                                    + "respaldo pendiente "
+                                                    + "fallida");
+                                        }
+                                        refreshStationDropdown();
+                                        refreshViewer();
+                                        refreshLive();
+                                    }
+                                });
+                            }
+                        }, "restaurar-respaldo").start();
+                    }
+                })
+                .show();
+    }
+
+    private void confirmDiscardPending() {
+        new AlertDialog.Builder(this)
+                .setTitle("Descartar el respaldo")
+                .setMessage("Se eliminará el archivo anterior apartado "
+                        + "y ya no podrá restaurarse. El archivo actual "
+                        + "no se toca. ¿Seguro?")
+                .setNegativeButton("Cancelar", null)
+                .setPositiveButton("Descartar el respaldo",
+                        new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        if (archiveWorkBusy()) return;
+                        showArchiveWork("Descartando el respaldo", false);
+                        new Thread(new Runnable() {
+                            public void run() {
+                                final boolean ok =
+                                        archive.discardPendingBackup();
+                                handler.post(new Runnable() {
+                                    public void run() {
+                                        finishArchiveWork();
+                                        if (ok) {
+                                            toast("Respaldo anterior "
+                                                    + "descartado.");
+                                            onLog("Respaldo anterior "
+                                                    + "pendiente descartado "
+                                                    + "por el usuario");
+                                        } else {
+                                            showMessage("No se pudo descartar",
+                                                    "El respaldo sigue "
+                                                            + "conservado "
+                                                            + "dentro de la "
+                                                            + "app.");
+                                        }
+                                        refreshStationDropdown();
+                                        refreshViewer();
+                                        refreshLive();
+                                    }
+                                });
+                            }
+                        }, "descartar-respaldo").start();
                     }
                 })
                 .show();
@@ -4380,50 +4714,228 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 .show();
     }
 
-    private void applyImport(boolean replace) {
-        if (pendingBackup == null) return;
-        try {
-            String result;
-            if (replace) {
-                String aside = archive.importBackupReplace(pendingBackup);
-                result = "Archivo sustituido por la copia. El anterior "
-                        + "quedó apartado dentro de la app.";
-                onLog(result + " Apartado en " + aside);
-            } else {
-                Archive.BackupMergeResult merged =
-                        archive.importBackupMergeWithReport(pendingBackup);
-                result = "Copia fusionada: " + merged.added
-                        + " muestras nuevas guardadas.";
-                onLog(result);
-                if (merged.partial()) {
-                    // v4.1: fusion parcial, aviso claro en pantalla.
-                    result = "Fusión parcial: " + merged.added
-                            + " muestras nuevas guardadas, pero "
-                            + merged.seriesFailed + " serie(s) no se "
-                            + "pudieron guardar.";
-                    onLog(result + " " + merged.firstError);
-                    showMessage("Fusión parcial", result
-                            + "\n\nMotivo: " + merged.firstError);
+    private void applyImport(final boolean replace) {
+        if (pendingBackup == null || archiveWorkBusy()) return;
+        final Archive.Backup backup = pendingBackup;
+        pendingBackup = null;
+        showArchiveWork(replace ? "Sustituyendo el archivo"
+                : "Fusionando la copia", false);
+        new Thread(new Runnable() {
+            public void run() {
+                try {
+                    String result;
+                    String partialError = null;
+                    if (replace) {
+                        String aside = archive.importBackupReplace(backup);
+                        result = "Archivo sustituido por la copia. El "
+                                + "anterior quedó apartado dentro de la app.";
+                        final String log = result + " Apartado en " + aside;
+                        handler.post(new Runnable() {
+                            public void run() { onLog(log); }
+                        });
+                    } else {
+                        Archive.BackupMergeResult merged =
+                                archive.importBackupMergeWithReport(backup);
+                        result = "Copia fusionada: " + merged.added
+                                + " muestras nuevas guardadas.";
+                        if (merged.partial()) {
+                            result = "Fusión parcial: " + merged.added
+                                    + " muestras nuevas guardadas, pero "
+                                    + merged.seriesFailed + " serie(s) no "
+                                    + "se pudieron guardar.";
+                            partialError = merged.firstError;
+                        }
+                    }
+                    final String finalResult = result;
+                    final String finalPartial = partialError;
+                    handler.post(new Runnable() {
+                        public void run() {
+                            finishArchiveWork();
+                            SharedPreferences.Editor ed =
+                                    getSharedPreferences(PREFS, MODE_PRIVATE)
+                                            .edit();
+                            for (java.util.Map.Entry<String, String> e
+                                    : backup.names.entrySet()) {
+                                stationNames.put(e.getKey(), e.getValue());
+                                ed.putString("nombre_" + e.getKey(),
+                                        e.getValue());
+                            }
+                            ed.apply();
+                            onLog(finalResult
+                                    + (finalPartial != null
+                                            ? " " + finalPartial : ""));
+                            if (finalPartial != null) {
+                                showMessage("Fusión parcial", finalResult
+                                        + "\n\nMotivo: " + finalPartial);
+                            } else {
+                                toast(finalResult);
+                            }
+                            refreshStationDropdown();
+                            refreshViewer();
+                            refreshLive();
+                            offerLinkAfterImport(backup);
+                        }
+                    });
+                } catch (final Exception e) {
+                    handler.post(new Runnable() {
+                        public void run() {
+                            finishArchiveWork();
+                            onLog("Fallo al importar la copia: "
+                                    + e.getMessage());
+                            showMessage("No se pudo importar la copia",
+                                    "Motivo: " + e.getMessage());
+                            refreshStationDropdown();
+                            refreshViewer();
+                            refreshLive();
+                        }
+                    });
                 }
             }
-            SharedPreferences.Editor ed =
-                    getSharedPreferences(PREFS, MODE_PRIVATE).edit();
-            for (java.util.Map.Entry<String, String> e
-                    : pendingBackup.names.entrySet()) {
-                stationNames.put(e.getKey(), e.getValue());
-                ed.putString("nombre_" + e.getKey(), e.getValue());
+        }, "importar-copia").start();
+    }
+
+    /** Tras importar en otro movil, ofrecer vincular (v4.3). */
+    private void offerLinkAfterImport(Archive.Backup backup) {
+        String current = archive.currentStation();
+        if (Archive.UNKNOWN_STATION.equals(current)) return;
+        String candidate = null;
+        for (java.util.Map.Entry<String,
+                java.util.Map<Integer, Archive.Series>> e
+                : backup.data.entrySet()) {
+            String clean = Archive.sanitizeStation(e.getKey());
+            int samples = 0;
+            for (Archive.Series ser : e.getValue().values()) {
+                samples += ser.n;
             }
-            ed.apply();
-            toast(result);
-        } catch (Exception e) {
-            onLog("Fallo al importar la copia: " + e.getMessage());
-            showMessage("No se pudo importar la copia",
-                    "Motivo: " + e.getMessage());
+            if (!clean.equals(current) && samples > 0) {
+                if (candidate != null) return; // varias: boton manual
+                candidate = clean;
+            }
         }
-        pendingBackup = null;
-        refreshStationDropdown();
-        refreshViewer();
-        refreshLive();
+        if (candidate == null) return;
+        final String source = candidate;
+        new AlertDialog.Builder(this)
+                .setTitle("Vincular histórico importado")
+                .setMessage("El histórico importado quedó en «"
+                        + stationLabel(source) + "» y las lecturas nuevas "
+                        + "de esta estación irán a otra serie. ¿Unirlo a "
+                        + "la estación actual? No se comparte ni se "
+                        + "necesita su dirección Bluetooth.")
+                .setNegativeButton("Ahora no", null)
+                .setPositiveButton("Vincular",
+                        new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        doLinkImported(source);
+                    }
+                })
+                .show();
+    }
+
+    private void showLinkImported() {
+        if (archiveWorkBusy()) return;
+        final String current = archive.currentStation();
+        if (Archive.UNKNOWN_STATION.equals(current)) {
+            showMessage("Vincular histórico importado",
+                    "Primero conecta una vez con tu estación para que "
+                            + "sea la estación actual; después podrás "
+                            + "unirle el histórico importado.");
+            return;
+        }
+        final List<String> candidates = new ArrayList<String>();
+        List<String> labels = new ArrayList<String>();
+        for (String st : archive.stations()) {
+            if (st.equals(current)) continue;
+            int samples = archive.totalSamples(st);
+            if (samples == 0) continue;
+            candidates.add(st);
+            labels.add(stationLabel(st) + " · " + samples + " muestras");
+        }
+        if (candidates.isEmpty()) {
+            showMessage("Vincular histórico importado",
+                    "No hay otro histórico importado que vincular a la "
+                            + "estación actual.");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Vincular a la estación actual")
+                .setItems(labels.toArray(new CharSequence[0]),
+                        new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int which) {
+                        final String source = candidates.get(which);
+                        new AlertDialog.Builder(MainActivity.this)
+                                .setTitle("Vincular histórico importado")
+                                .setMessage("Se unirá «"
+                                        + stationLabel(source)
+                                        + "» a la estación actual. La "
+                                        + "estación de origen solo se "
+                                        + "eliminará tras verificar en "
+                                        + "disco que todo quedó guardado; "
+                                        + "si hay conflictos, se "
+                                        + "conservará.")
+                                .setNegativeButton("Cancelar", null)
+                                .setPositiveButton("Vincular",
+                                        new DialogInterface.OnClickListener() {
+                                    public void onClick(DialogInterface d2,
+                                                        int w) {
+                                        doLinkImported(source);
+                                    }
+                                })
+                                .show();
+                    }
+                })
+                .setNegativeButton("Cancelar", null)
+                .show();
+    }
+
+    private void doLinkImported(final String source) {
+        if (archiveWorkBusy()) return;
+        final String target = archive.currentStation();
+        showArchiveWork("Vinculando el histórico", false);
+        new Thread(new Runnable() {
+            public void run() {
+                final Archive.LinkResult r =
+                        archive.linkStation(source, target);
+                handler.post(new Runnable() {
+                    public void run() {
+                        finishArchiveWork();
+                        if (r.linked()) {
+                            stationNames.remove(source);
+                            getSharedPreferences(PREFS, MODE_PRIVATE)
+                                    .edit()
+                                    .remove("nombre_" + source)
+                                    .apply();
+                            if (source.equals(viewerStation)) {
+                                viewerStation = target;
+                            }
+                            toast("Histórico vinculado: " + r.added
+                                    + " muestras nuevas en la estación "
+                                    + "actual.");
+                            onLog("Historico importado vinculado de "
+                                    + source + " a " + target);
+                        } else {
+                            String msg = "No se completó la vinculación. "
+                                    + "El histórico de origen se conserva.";
+                            if (r.conflicts > 0) {
+                                msg += " Hubo " + r.conflicts
+                                        + " muestras en conflicto "
+                                        + "(manda lo ya guardado).";
+                            }
+                            if (r.error != null) {
+                                msg += " Motivo: " + r.error;
+                            }
+                            showMessage("Vincular histórico importado",
+                                    msg);
+                            onLog("Vinculacion no completada de "
+                                    + source + " a " + target + ": "
+                                    + msg);
+                        }
+                        refreshStationDropdown();
+                        refreshViewer();
+                        refreshLive();
+                    }
+                });
+            }
+        }, "vincular-historico").start();
     }
 
     public void onSyncResult(String summary, int nivel) {
@@ -4686,6 +5198,11 @@ public class MainActivity extends Activity implements BleManager.Listener {
     }
 
     protected void onDestroy() {
+        archiveWorkCancelled.set(true);
+        if (archiveWorkDialog != null) {
+            archiveWorkDialog.dismiss();
+            archiveWorkDialog = null;
+        }
         stopIceBlink();
         if (archive != null) archive.flush();
         handler.removeCallbacks(historyTimeout);
@@ -5653,8 +6170,12 @@ public class MainActivity extends Activity implements BleManager.Listener {
             else refreshHistoryChips();
             return;
         }
-        mergeAssembler(why, complete);
-        if (complete) {
+        boolean saved = mergeAssembler(why, complete);
+        if (!saved && !queueUnsaved.contains(
+                channelName(historyChannel))) {
+            queueUnsaved.add(channelName(historyChannel));
+        }
+        if (HistoryDownloadLogic.completeAndSaved(complete, saved)) {
             if (!queueNames.contains(channelName(historyChannel))) {
                 queueNames.add(channelName(historyChannel));
             }
@@ -5664,9 +6185,11 @@ public class MainActivity extends Activity implements BleManager.Listener {
             }
             onLog("Histórico de " + channelName(historyChannel)
                     + " INCOMPLETO tras " + historyAttempt
-                    + " intentos (" + completenessText()
-                    + "); se guarda lo recibido y se avisa, no se da "
-                    + "por descargado");
+                    + " intentos (" + completenessText() + "); "
+                    + (saved
+                            ? "se guarda lo recibido"
+                            : "lo recibido NO se pudo guardar")
+                    + " y se avisa, no se da por descargado");
         }
         refreshViewer();
         if (queueActive) scheduleNextInQueue();
@@ -5680,7 +6203,8 @@ public class MainActivity extends Activity implements BleManager.Listener {
      * conflictos, descartadas por otro canal/corte, rango recibido,
      * secuencias, RSSI y motivo de fin.
      */
-    private void mergeAssembler(String why, boolean complete) {
+    /** Devuelve true solo si todo lo recibido quedo guardado. */
+    private boolean mergeAssembler(String why, boolean complete) {
         long downloadedAt = System.currentTimeMillis();
         long[] allT = Archive.historyEpochMinutes(downloadedAt,
                 java.time.ZoneId.systemDefault(), History.HOURS);
@@ -5715,6 +6239,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
         Archive.MergeResult res = n == 0 ? new Archive.MergeResult()
                 : archive.mergeWithReport(
                         historyChannel, t, a, b, true, false);
+        boolean saved = res.written;
         int conflicts = res.conflicts;
         int completed = res.completed;
         int newSamples = res.added;
@@ -5760,6 +6285,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
                     : archive.mergeWithReport(
                             Archive.SERIES_PRESSURE, t, pa, pb, true,
                             false);
+            saved = saved && pRes.written;
             conflicts += pRes.conflicts;
             completed += pRes.completed;
             newSamples += pRes.added;
@@ -5778,6 +6304,9 @@ public class MainActivity extends Activity implements BleManager.Listener {
                     .append(", presión seq/start ")
                     .append(assembler.pressureSequencesText());
         }
+        diag.append(saved ? " · guardado en el archivo"
+                : " · RECIBIDO SIN GUARDAR ("
+                        + archive.lastWriteError() + ")");
         diag.append(" · última petición hace ")
                 .append(Math.max(0, (downloadedAt - historyRequestAtMs) / 1000))
                 .append(" s · última trama hace ")
@@ -5793,6 +6322,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
         queueAlready += already;
         queueConflicts += conflicts;
         onLog("Histórico fusionado (" + why + "): " + diag.toString().trim());
+        return saved;
     }
 
     private String rangeText(long[] allT, int first, int last) {
@@ -5946,7 +6476,8 @@ public class MainActivity extends Activity implements BleManager.Listener {
                     b[i] = d.hum == null || Float.isNaN(d.hum[i]) ? Archive.NO_HUM
                             : Math.round(d.hum[i]);
                 }
-                archive.merge(ch, t, a, b, true, false);
+                boolean saved = archive.mergeWithReport(
+                        ch, t, a, b, true, false).written;
                 if (ch == 0 && d.pressure != null) {
                     int[] pa = new int[History.HOURS];
                     int[] pb = new int[History.HOURS];
@@ -5955,11 +6486,24 @@ public class MainActivity extends Activity implements BleManager.Listener {
                                 : Math.round(d.pressure[i] * 10);
                         pb[i] = 65535;
                     }
-                    archive.merge(Archive.SERIES_PRESSURE, t, pa, pb, true, false);
+                    saved = archive.mergeWithReport(
+                            Archive.SERIES_PRESSURE, t, pa, pb, true,
+                            false).written && saved;
                 }
-                onLog("Migrado al archivo el histórico v1.0 de " + channelName(ch));
+                if (saved) {
+                    onLog("Migrado al archivo el histórico v1.0 de "
+                            + channelName(ch));
+                    f.delete();
+                } else {
+                    // v4.3: sin verificar el guardado no se borra el
+                    // CSV original, puede ser la unica copia.
+                    onLog("Migración v1.0 de " + channelName(ch)
+                            + " no guardada; CSV original conservado");
+                }
+            } else {
+                onLog("CSV v1.0 de " + channelName(ch)
+                        + " no legible; fichero conservado sin borrar");
             }
-            f.delete();
         }
     }
 

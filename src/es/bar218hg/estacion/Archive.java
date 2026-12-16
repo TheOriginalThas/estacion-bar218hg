@@ -197,15 +197,45 @@ public class Archive {
             if (!legacy.exists()) continue;
             try {
                 Decoded d = decode(readAll(legacy), s);
-                if (d.headerOk && d.series.n > 0) {
-                    mergeSeries(target, s, d.series, false);
+                if (!d.headerOk || d.discardedBytes > 0) {
+                    // v4.3: un original antiguo que no decodifica
+                    // limpio NO se borra: puede ser la unica copia.
+                    integrity.add("Migracion de serie_" + s + ".bin no "
+                            + "verificada (" + d.problem + "); fichero "
+                            + "original conservado sin borrar");
+                    continue;
+                }
+                if (d.series.n > 0) {
+                    MergeResult r = mergeSeriesWithReport(
+                            target, s, d.series, false);
+                    if (!r.written) {
+                        integrity.add("Migracion de serie_" + s
+                                + ".bin no guardada; fichero original "
+                                + "conservado sin borrar");
+                        continue;
+                    }
                 }
                 File dest = fileFor(target, s);
-                if (!dest.exists() && d.headerOk) {
+                if (!dest.exists()) {
                     dest.getParentFile().mkdirs();
                     writeAtomic(dest, encode(s, d.series));
                 }
-                legacy.delete();
+                // Solo se borra el original tras verificar el nuevo
+                // en disco, limpio y con todas las muestras.
+                Decoded check = decode(readAll(dest), s);
+                if (!check.headerOk || check.discardedBytes > 0
+                        || check.series.n < d.series.n) {
+                    integrity.add("Migracion de serie_" + s + ".bin no "
+                            + "verificada en destino; fichero original "
+                            + "conservado sin borrar");
+                    continue;
+                }
+                if (!legacy.delete()) {
+                    integrity.add("Migracion de serie_" + s + ".bin "
+                            + "verificada, pero no se pudo borrar el "
+                            + "original; se conserva");
+                    continue;
+                }
                 new File(dir, "serie_" + s + ".bin.tmp").delete();
                 moved++;
             } catch (Exception e) {
@@ -621,9 +651,31 @@ public class Archive {
      * Exporta todo el archivo a CSV con columna de estacion. Devuelve
      * el numero de filas escritas.
      */
+    /** Progreso/cancelacion de una exportacion (v4.3): devolver
+     *  false cancela; la exportacion lanza excepcion y el fichero
+     *  destino puede quedar parcial. */
+    public interface ExportListener {
+        boolean onProgress(String phase, int done, int total);
+    }
+
+    private static void checkExport(ExportListener listener, String phase,
+                                    int done, int total) throws Exception {
+        if (listener != null && !listener.onProgress(phase, done, total)) {
+            throw new Exception("exportacion cancelada por el usuario");
+        }
+    }
+
     public synchronized int exportCsv(java.io.OutputStream out, ZoneId zone,
                                       Map<String, String> stationNames,
                                       Map<Integer, String> sensorNames)
+            throws Exception {
+        return exportCsv(out, zone, stationNames, sensorNames, null);
+    }
+
+    public synchronized int exportCsv(java.io.OutputStream out, ZoneId zone,
+                                      Map<String, String> stationNames,
+                                      Map<Integer, String> sensorNames,
+                                      ExportListener listener)
             throws Exception {
         flush();
         java.io.BufferedWriter w = new java.io.BufferedWriter(
@@ -633,10 +685,15 @@ public class Archive {
         java.time.format.DateTimeFormatter fmt =
                 java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm");
         int rows = 0;
-        for (String station : stations()) {
+        List<String> csvStations = stations();
+        int csvTotal = csvStations.size() * (SERIES_PRESSURE + 1);
+        int csvDone = 0;
+        for (String station : csvStations) {
             String stName = stationNames != null && stationNames.containsKey(station)
                     ? stationNames.get(station) : station;
             for (int s = 0; s <= SERIES_PRESSURE; s++) {
+                checkExport(listener, "Exportando CSV", csvDone, csvTotal);
+                csvDone++;
                 Series v = load(station, s);
                 String name = s == SERIES_PRESSURE ? "presion"
                         : sensorNames != null && sensorNames.containsKey(s)
@@ -694,6 +751,13 @@ public class Archive {
     public synchronized int exportBackup(java.io.OutputStream out,
                                          Map<String, String> stationNames)
             throws Exception {
+        return exportBackup(out, stationNames, null);
+    }
+
+    public synchronized int exportBackup(java.io.OutputStream out,
+                                         Map<String, String> stationNames,
+                                         ExportListener listener)
+            throws Exception {
         flush();
         // v4.1: validar ANTES de escribir un solo byte, con los
         // mismos limites que readBackup aplica al importar. Si el
@@ -725,8 +789,13 @@ public class Archive {
                 new java.util.HashSet<String>();
         long totalBytes = manifest.length;
         long totalSamples = 0;
+        int validateTotal = sts.size() * (SERIES_PRESSURE + 1);
+        int validateDone = 0;
         for (String st : sts) {
             for (int ser = 0; ser <= SERIES_PRESSURE; ser++) {
+                checkExport(listener, "Comprobando la copia",
+                        validateDone, validateTotal);
+                validateDone++;
                 Series v = load(st, ser);
                 if (v.n == 0) continue;
                 stationsWithData.add(st);
@@ -767,11 +836,15 @@ public class Archive {
             throw new Exception("el historico esta vacio; "
                     + "no hay nada que exportar");
         }
+        checkExport(listener, "Exportando copia", 0,
+                entryStations.size());
         ZipOutputStream zip = new ZipOutputStream(out);
         zip.putNextEntry(new ZipEntry("manifiesto.txt"));
         zip.write(manifest);
         zip.closeEntry();
         for (int i = 0; i < entryStations.size(); i++) {
+            checkExport(listener, "Exportando copia", i,
+                    entryStations.size());
             int ser = entrySeries.get(i);
             Series v = load(entryStations.get(i), ser);
             zip.putNextEntry(new ZipEntry("estaciones/"
@@ -779,6 +852,8 @@ public class Archive {
             zip.write(encode(ser, v));
             zip.closeEntry();
         }
+        checkExport(listener, "Exportando copia",
+                entryStations.size(), entryStations.size());
         zip.finish();
         zip.flush();
         return entryStations.size();
@@ -944,6 +1019,106 @@ public class Archive {
         return result;
     }
 
+    /** Resultado de vincular un historico importado (v4.3). */
+    public static class LinkResult {
+        public int added = 0;
+        public int conflicts = 0;
+        public int seriesOk = 0;
+        public int seriesFailed = 0;
+        public boolean sourceRemoved = false;
+        public String error = null;
+        public boolean linked() {
+            return seriesFailed == 0 && conflicts == 0 && sourceRemoved;
+        }
+    }
+
+    /**
+     * Vincula el historico de una estacion importada (otra clave,
+     * p. ej. al cambiar de movil la sal cambia y la misma estacion
+     * genera otra clave) con la estacion actual: fusiona serie a
+     * serie en la actual sin compartir ni necesitar la direccion
+     * Bluetooth. La estacion de origen solo se elimina despues de
+     * verificar en disco que la actual contiene todas sus marcas;
+     * si hay conflictos o fallos de escritura, el origen se
+     * conserva entero y se informa.
+     */
+    public synchronized LinkResult linkStation(String sourceKey,
+                                               String targetKey) {
+        LinkResult result = new LinkResult();
+        String source = sanitizeStation(sourceKey);
+        String target = sanitizeStation(targetKey);
+        if (source.equals(target)) {
+            result.error = "es la misma estacion";
+            return result;
+        }
+        if (UNKNOWN_STATION.equals(target)) {
+            result.error = "todavia no hay una estacion actual conocida";
+            return result;
+        }
+        if (totalSamples(source) == 0) {
+            result.error = "esa estacion no tiene muestras archivadas";
+            return result;
+        }
+        for (int ser = 0; ser <= SERIES_PRESSURE; ser++) {
+            Series in = copyOf(load(source, ser));
+            if (in.n == 0) continue;
+            MergeResult r = mergeSeriesWithReport(target, ser, in, false);
+            if (r.written) {
+                result.added += r.added;
+                result.conflicts += r.conflicts;
+                result.seriesOk++;
+            } else {
+                result.seriesFailed++;
+                if (result.error == null) result.error = r.error;
+            }
+        }
+        if (result.seriesFailed > 0 || result.conflicts > 0) {
+            integrity.add("Vinculacion de " + source + " a " + target
+                    + " no completada (" + result.seriesFailed
+                    + " series sin guardar, " + result.conflicts
+                    + " conflictos); estacion de origen conservada");
+            return result;
+        }
+        // Verificar en disco: cada marca del origen esta en el destino.
+        Map<String, Integer> disk = verifyTreeMap(stationsDir());
+        if (disk == null) {
+            result.error = "no se pudo verificar el archivo en disco";
+            return result;
+        }
+        for (int ser = 0; ser <= SERIES_PRESSURE; ser++) {
+            Series in = load(source, ser);
+            if (in.n == 0) continue;
+            Integer onDisk = disk.get(target + "/" + ser);
+            Series outSeries = load(target, ser);
+            if (onDisk == null || onDisk.intValue() != outSeries.n) {
+                result.error = "la verificacion en disco no coincide";
+                return result;
+            }
+            for (int i = 0; i < in.n; i++) {
+                if (Arrays.binarySearch(outSeries.tMin, 0,
+                        outSeries.n, in.tMin[i]) < 0) {
+                    result.error = "falta una muestra tras vincular";
+                    return result;
+                }
+            }
+        }
+        File sourceDir = stationDir(source);
+        if (!deleteTree(sourceDir) || sourceDir.exists()) {
+            result.error = "vinculado, pero no se pudo eliminar la "
+                    + "estacion de origen; queda duplicada";
+            return result;
+        }
+        for (int ser = 0; ser <= SERIES_PRESSURE; ser++) {
+            cache.remove(source + "/" + ser);
+        }
+        if (currentStation.equals(source)) currentStation = target;
+        result.sourceRemoved = true;
+        integrity.add("Historico de " + source + " vinculado a "
+                + target + " y verificado (" + result.added
+                + " muestras nuevas)");
+        return result;
+    }
+
     /**
      * Sustituye el archivo actual por la copia de forma atomica:
      * primero prepara y verifica la copia entera en
@@ -985,10 +1160,18 @@ public class Archive {
         // 1) Preparar y comprobar la copia entera, sin tocar el archivo.
         try {
             int stagedSamples = 0;
+            java.util.Set<String> stagedKeys =
+                    new java.util.HashSet<String>();
             for (Map.Entry<String, Map<Integer, Series>> e : backup.data.entrySet()) {
                 for (Map.Entry<Integer, Series> se : e.getValue().entrySet()) {
                     Series ser = se.getValue();
                     ser.formatVersion = FORMAT_V2;
+                    String stagedKey = sanitizeStation(e.getKey())
+                            + "/" + se.getKey();
+                    if (!stagedKeys.add(stagedKey)) {
+                        throw new Exception("la copia tiene estaciones "
+                                + "que colisionan: " + e.getKey());
+                    }
                     File f = new File(staging, "estaciones/"
                             + sanitizeStation(e.getKey())
                             + "/serie_" + se.getKey() + ".bin");
@@ -1129,6 +1312,36 @@ public class Archive {
     }
 
     /**
+     * Descarta explicitamente el respaldo pendiente (v4.3): sin
+     * esto, un respaldo que el usuario no quiere recuperar dejaba
+     * «Sustituir» bloqueado para siempre. Solo se da por descartado
+     * si el respaldo y el diario desaparecen de verdad; el archivo
+     * actual no se toca.
+     */
+    public synchronized boolean discardPendingBackup() {
+        if (pendingAside == null) return false;
+        File aside = new File(dir, pendingAside);
+        if (!deleteTree(aside) || aside.exists()) {
+            integrity.add("No se pudo descartar el respaldo pendiente "
+                    + pendingAside + "; sigue conservado");
+            return false;
+        }
+        File journal = journalFile();
+        journal.delete();
+        if (journal.exists()) {
+            integrity.add("Respaldo pendiente descartado, pero no se "
+                    + "pudo borrar el diario de restauracion");
+            return false;
+        }
+        integrity.add("Respaldo pendiente descartado por el usuario: "
+                + pendingAside);
+        pendingAside = null;
+        syncDir(dir);
+        pruneAsides();
+        return true;
+    }
+
+    /**
      * Restaura el respaldo pendiente, verificando en disco antes de
      * darlo por bueno (v4.2). Lo que hubiera en su sitio NO se borra:
      * se aparta como un respaldo previo mas, para conservar ambas
@@ -1142,50 +1355,98 @@ public class Archive {
         File aside = new File(dir, pendingAside);
         File asideStations = new File(aside, "estaciones");
         if (!asideStations.isDirectory()) return false;
-        int expected = verifyTree(asideStations);
-        if (expected < 0) return false;
+        // v4.3: validar las series recuperadas una a una, no solo
+        // un total: mapa estacion/serie -> muestras, leido de disco.
+        Map<String, Integer> expectedMap = verifyTreeMap(asideStations);
+        int expected = mapTotal(expectedMap);
+        if (expectedMap == null || expected <= 0) return false;
         File sd = stationsDir();
         boolean hadCurrent = sd.exists();
         String displacedName = null;
         File displacedStations = null;
         if (hadCurrent) {
             displacedName = uniqueAsideName();
-            File displaced = new File(dir, displacedName);
-            displaced.mkdirs();
-            displacedStations = new File(displaced, "estaciones");
-            if (!sd.renameTo(displacedStations)) {
-                deleteTree(displaced);
-                return false;
-            }
-            syncDir(dir);
+            displacedStations = new File(new File(dir, displacedName),
+                    "estaciones");
         }
-        if (!asideStations.renameTo(sd) || verifyTree(sd) != expected) {
-            // Deshacer sin borrar nada: lo restaurado a medias vuelve
-            // a su respaldo y lo desplazado vuelve a su sitio.
-            if (sd.exists() && !asideStations.exists()) {
-                sd.renameTo(asideStations);
-            }
-            if (hadCurrent && displacedStations.exists()
-                    && !sd.exists()) {
-                displacedStations.renameTo(sd);
-                deleteTree(new File(dir, displacedName));
-            }
-            syncDir(dir);
-            cache.clear();
-            integrity.add("Restauracion del respaldo pendiente no "
-                    + "verificada; ambas copias se conservan");
+        // Diario ANTES de mover nada: si el almacenamiento falla o
+        // Android cierra la app durante la recuperacion, al arrancar
+        // se sabe que copias hay y ninguna se da por buena sin
+        // verificar sus series en disco.
+        try {
+            writeJournal("restaurando", pendingAside, displacedName,
+                    expected);
+        } catch (Exception e) {
+            integrity.add("No se pudo escribir el diario de "
+                    + "restauracion; no se ha movido nada");
             return false;
         }
+        boolean displacedMoved = false;
+        if (hadCurrent) {
+            new File(dir, displacedName).mkdirs();
+            if (!sd.renameTo(displacedStations)) {
+                deleteTree(new File(dir, displacedName));
+                try { writeJournal("verificacion_fallida", pendingAside); }
+                catch (Exception ignored) {}
+                integrity.add("Restauracion del respaldo pendiente no "
+                        + "iniciada: no se pudo apartar el archivo "
+                        + "actual; ambas copias se conservan");
+                return false;
+            }
+            displacedMoved = true;
+            syncDir(dir);
+        }
+        boolean placed = asideStations.renameTo(sd);
         syncDir(dir);
-        deleteTree(stagingDir());
-        journalFile().delete();
-        deleteTree(aside);
-        pendingAside = null;
+        Map<String, Integer> placedMap = placed
+                ? verifyTreeMap(sd) : null;
+        if (placed && expectedMap.equals(placedMap)) {
+            deleteTree(stagingDir());
+            journalFile().delete();
+            if (journalFile().exists()) {
+                integrity.add("Archivo anterior restaurado y verificado, "
+                        + "pero no se pudo borrar el diario; se "
+                        + "comprobara al arrancar");
+            }
+            deleteTree(aside);
+            pendingAside = null;
+            cache.clear();
+            integrity.add("Archivo anterior restaurado y verificado ("
+                    + expected + " muestras)");
+            pruneAsides();
+            return true;
+        }
+        // Deshacer sin borrar nada y comprobando el deshacer: lo
+        // restaurado a medias vuelve a su respaldo y lo desplazado
+        // vuelve a su sitio. Si el deshacer no verifica, queda el
+        // diario «restaurando» y ambas copias donde esten.
+        boolean backAside = !placed;
+        if (placed && sd.exists() && !asideStations.exists()) {
+            backAside = sd.renameTo(asideStations);
+            syncDir(dir);
+        }
+        boolean backCurrent = !displacedMoved;
+        if (displacedMoved && displacedStations.exists()
+                && !sd.exists()) {
+            backCurrent = displacedStations.renameTo(sd);
+            syncDir(dir);
+            if (backCurrent) deleteTree(new File(dir, displacedName));
+        }
         cache.clear();
-        integrity.add("Archivo anterior restaurado y verificado ("
-                + expected + " muestras)");
-        pruneAsides();
-        return true;
+        boolean undoVerified = backAside && backCurrent
+                && expectedMap.equals(verifyTreeMap(asideStations));
+        if (undoVerified) {
+            try { writeJournal("verificacion_fallida", pendingAside); }
+            catch (Exception ignored) {}
+            integrity.add("Restauracion del respaldo pendiente no "
+                    + "verificada; ambas copias se conservan");
+        } else {
+            integrity.add("Restauracion del respaldo pendiente "
+                    + "interrumpida por un fallo de almacenamiento; "
+                    + "ambas copias se conservan y se comprobara al "
+                    + "arrancar");
+        }
+        return false;
     }
 
     /**
@@ -1195,15 +1456,37 @@ public class Archive {
      * Un arbol ausente o sin series devuelve 0.
      */
     private int verifyTree(File stationsRoot) {
-        if (stationsRoot == null || !stationsRoot.isDirectory()) return 0;
+        Map<String, Integer> map = verifyTreeMap(stationsRoot);
+        return map == null ? -1 : mapTotal(map);
+    }
+
+    private static int mapTotal(Map<String, Integer> map) {
+        if (map == null) return -1;
         int total = 0;
+        for (Integer n : map.values()) total += n.intValue();
+        return total;
+    }
+
+    /**
+     * Mapa estacion/serie -> muestras de un arbol estaciones/,
+     * verificando cada serie en disco. Null si algo no se puede
+     * leer o no verifica (v4.3: un fallo de almacenamiento al
+     * listar/leer ya no se confunde con un arbol vacio valido, que
+     * era dar por buena una recuperacion sin comprobarla). Un
+     * arbol ausente devuelve el mapa vacio.
+     */
+    private Map<String, Integer> verifyTreeMap(File stationsRoot) {
+        Map<String, Integer> out = new HashMap<String, Integer>();
+        if (stationsRoot == null) return null;
+        if (!stationsRoot.exists()) return out;
+        if (!stationsRoot.isDirectory()) return null;
         File[] kids = stationsRoot.listFiles();
-        if (kids == null) return 0;
+        if (kids == null) return null;
         for (File station : kids) {
-            if (!station.isDirectory()) continue;
-            if (!station.getName().matches("[a-z0-9_]{1,32}")) return -1;
+            if (!station.isDirectory()) return null;
+            if (!station.getName().matches("[a-z0-9_]{1,32}")) return null;
             File[] series = station.listFiles();
-            if (series == null) continue;
+            if (series == null) return null;
             for (File f : series) {
                 String name = f.getName();
                 if (!name.startsWith("serie_")
@@ -1213,17 +1496,17 @@ public class Archive {
                             6, name.length() - 4));
                     if (ser < 0 || ser > SERIES_PRESSURE
                             || !name.equals("serie_" + ser + ".bin")) {
-                        return -1;
+                        return null;
                     }
                     Decoded d = decode(readAll(f), ser);
-                    if (!d.headerOk || d.discardedBytes > 0) return -1;
-                    total += d.series.n;
+                    if (!d.headerOk || d.discardedBytes > 0) return null;
+                    out.put(station.getName() + "/" + ser, d.series.n);
                 } catch (Exception e) {
-                    return -1;
+                    return null;
                 }
             }
         }
-        return total;
+        return out;
     }
 
     /** Poda los respaldos previos: quedan los mas recientes. */
@@ -1265,8 +1548,20 @@ public class Archive {
     }
 
     private void writeJournal(String phase, String asideName) throws Exception {
-        writeAtomic(journalFile(), ("fase=" + phase + "\nrespaldo="
-                + asideName + "\n").getBytes("UTF-8"));
+        writeJournal(phase, asideName, null, -1);
+    }
+
+    private void writeJournal(String phase, String asideName,
+                              String displacedName, int samples)
+            throws Exception {
+        StringBuilder sb = new StringBuilder();
+        sb.append("fase=").append(phase).append("\n");
+        sb.append("respaldo=").append(asideName).append("\n");
+        if (displacedName != null) {
+            sb.append("desplazado=").append(displacedName).append("\n");
+        }
+        if (samples >= 0) sb.append("muestras=").append(samples).append("\n");
+        writeAtomic(journalFile(), sb.toString().getBytes("UTF-8"));
     }
 
     private boolean stationsHasData() {
@@ -1326,17 +1621,39 @@ public class Archive {
                         return;
                     }
                 }
-                if (staging.exists()) deleteTree(staging);
-                pruneAsides();
+                // v4.3: si lo que hay no se puede ni leer, no se
+                // borra lo preparado ni se podan respaldos: podrian
+                // ser la unica copia utilizable.
+                if (verifyTree(stationsDir()) >= 0) {
+                    if (staging.exists()) deleteTree(staging);
+                    pruneAsides();
+                } else {
+                    integrity.add("Archivo actual no verificable; se "
+                            + "conservan copia preparada y respaldos");
+                }
                 return;
             }
-            String phase = "", asideName = "";
+            String phase = "", asideName = "", displacedName = "";
+            int journalSamples = -1;
             for (String line : new String(readAll(journal), "UTF-8")
                     .split("\n")) {
                 if (line.startsWith("fase=")) phase = line.substring(5).trim();
                 if (line.startsWith("respaldo=")) {
                     asideName = line.substring(9).trim();
                 }
+                if (line.startsWith("desplazado=")) {
+                    displacedName = line.substring(11).trim();
+                }
+                if (line.startsWith("muestras=")) {
+                    try {
+                        journalSamples = Integer.parseInt(
+                                line.substring(9).trim());
+                    } catch (Exception ignored) {}
+                }
+            }
+            if (!displacedName.matches(
+                    "respaldo_previo_[0-9]+(_[0-9]+)?")) {
+                displacedName = "";
             }
             if (!asideName.matches("respaldo_previo_[0-9]+(_[0-9]+)?")) {
                 integrity.add("Diario de restauracion no reconocido; "
@@ -1347,6 +1664,61 @@ public class Archive {
             boolean asideOk = new File(aside, "estaciones").isDirectory();
             int currentVerify = verifyTree(stationsDir());
             boolean currentHas = stationsHasData();
+            if ("restaurando".equals(phase)) {
+                // Interrupcion durante restorePendingBackup (v4.3).
+                File asideStations = new File(aside, "estaciones");
+                int asideVerify = verifyTree(asideStations);
+                if (asideStations.isDirectory()
+                        && journalSamples > 0
+                        && asideVerify == journalSamples) {
+                    pendingAside = asideName;
+                    integrity.add("Restauracion interrumpida; el "
+                            + "respaldo verifica y se ofrece, ambas "
+                            + "copias se conservan");
+                    return;
+                }
+                if (!asideStations.exists() && journalSamples > 0
+                        && currentVerify == journalSamples
+                        && currentHas) {
+                    deleteTree(staging);
+                    journal.delete();
+                    integrity.add("Restauracion ya aplicada y "
+                            + "verificada; restos limpiados");
+                    pruneAsides();
+                    return;
+                }
+                File displacedStations = displacedName.length() == 0
+                        ? null : new File(new File(dir, displacedName),
+                                "estaciones");
+                if (!asideStations.exists()
+                        && displacedStations != null
+                        && displacedStations.isDirectory()) {
+                    // Lo restaurado quedo en su sitio sin verificar
+                    // y el archivo anterior esta desplazado: ofrecer
+                    // ese, conservando tambien lo que hay en su sitio.
+                    pendingAside = displacedName;
+                    try {
+                        writeJournal("verificacion_fallida",
+                                displacedName);
+                    } catch (Exception ignored) {}
+                    integrity.add("Restauracion interrumpida sin "
+                            + "verificar; ambas copias se conservan y "
+                            + "se ofrece el archivo anterior ("
+                            + displacedName + ")");
+                    return;
+                }
+                pendingAside = asideOk ? asideName
+                        : displacedStations != null
+                                && displacedStations.isDirectory()
+                                ? displacedName : null;
+                integrity.add("Restauracion interrumpida sin verificar; "
+                        + "ambas copias se conservan"
+                        + (pendingAside != null
+                                ? " y se ofrece restaurar el archivo "
+                                        + "anterior (" + pendingAside + ")"
+                                : ""));
+                return;
+            }
             if ("preparada".equals(phase)) {
                 if (!asideOk && currentVerify >= 0) {
                     // Interrupcion antes de apartar el original, y lo
@@ -1373,7 +1745,7 @@ public class Archive {
                 return;
             }
             if ("hecha".equals(phase)) {
-                if (currentVerify >= 0) {
+                if (currentHas && currentVerify > 0) {
                     deleteTree(staging);
                     journal.delete();
                     integrity.add("Restauracion ya aplicada y "
@@ -1405,7 +1777,7 @@ public class Archive {
             }
             // Fase apartado: el original ya estaba apartado.
             int expected = stagedExpectedSamples(staging);
-            if (currentHas && expected >= 0
+            if (currentHas && expected > 0
                     && currentVerify == expected) {
                 // La copia ya estaba en su sitio y verifica entera.
                 deleteTree(staging);
@@ -1416,10 +1788,11 @@ public class Archive {
                 return;
             }
             File stagedStations = new File(staging, "estaciones");
-            boolean stagingComplete = expected >= 0
+            boolean stagingComplete = expected > 0
                     && stagedStations.isDirectory()
                     && verifyTree(stagedStations) == expected;
-            if (!currentHas && stagingComplete) {
+            if (!currentHas && stagingComplete
+                    && verifyTree(stationsDir()) >= 0) {
                 deleteTree(stationsDir());
                 if (stagedStations.renameTo(stationsDir())
                         && verifyTree(stationsDir()) == expected) {
@@ -1476,11 +1849,12 @@ public class Archive {
         return newest;
     }
 
-    private static void deleteTree(File f) {
-        if (f == null || !f.exists()) return;
+    private static boolean deleteTree(File f) {
+        if (f == null || !f.exists()) return true;
         File[] kids = f.listFiles();
-        if (kids != null) for (File k : kids) deleteTree(k);
-        f.delete();
+        boolean ok = true;
+        if (kids != null) for (File k : kids) ok = deleteTree(k) && ok;
+        return f.delete() && ok;
     }
 
     // ---------------- Tamanos ----------------
@@ -1498,6 +1872,23 @@ public class Archive {
             if (f.exists()) total += f.length();
         }
         return total;
+    }
+
+    /** ¿Hay alguna muestra en disco? Sin decodificar (v4.3). */
+    public synchronized boolean hasSamples() {
+        File sd = stationsDir();
+        File[] kids = sd.listFiles();
+        if (kids == null) return false;
+        for (File station : kids) {
+            File[] series = station.listFiles();
+            if (series == null) continue;
+            for (File f : series) {
+                if (f.getName().startsWith("serie_")
+                        && f.getName().endsWith(".bin")
+                        && f.length() > 8) return true;
+            }
+        }
+        return false;
     }
 
     public synchronized int totalSamples() {
