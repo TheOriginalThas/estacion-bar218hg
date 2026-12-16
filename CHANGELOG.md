@@ -8,6 +8,34 @@ All notable changes to this project are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [4.2] - 2026-12-16
+
+### Corregido / Fixed
+
+- Robustez de la copia de seguridad tras la auditoría de la 4.1:
+  una sustitución interrumpida ya no puede afirmar que el archivo
+  original está intacto sin comprobarlo; si algo no verifica se
+  conservan ambas copias y el diario, y el archivo anterior apartado
+  se ofrece para restaurar al arrancar. Un original que no verifica
+  ya no se declara «restaurado y verificado». Restaurar el respaldo
+  conserva también lo que hubiera en su sitio, apartado como un
+  respaldo más, en vez de borrarlo. Con el histórico vacío ya no se
+  ofrece exportar una copia que no se podría reabrir. Exportar ya no
+  carga la copia entera en memoria: valida y escribe serie a serie.
+  El README compila con `bash build.sh`, sin depender del bit de
+  ejecutable. / Backup robustness after the 4.1 audit: an interrupted
+  replace can no longer claim the original archive is intact without
+  checking; if anything fails verification both copies and the journal
+  are kept and the set-aside previous archive is offered for restore
+  on startup. An original that does not verify is no longer declared
+  "restored and verified". Restoring the pending backup also keeps
+  whatever was in its place, set aside as another backup instead of
+  deleting it. With an empty archive, exporting a backup that could
+  not be reopened is no longer offered. Export no longer loads the
+  whole backup into memory: it validates and writes series by series.
+  The README builds with `bash build.sh`, without depending on the
+  executable bit.
+
 ## [4.1] - 2026-12-16
 
 ### Corregido / Fixed
