@@ -8,6 +8,23 @@ All notable changes to this project are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [3.26] - 2026-12-16
+
+### Corregido / Fixed
+
+- Restauración atómica de copias: la copia se prepara y verifica
+  entera antes de sustituir el histórico, y si Android cierra la app
+  a mitad del reemplazo, al arrancar se completa el cambio o se
+  recupera el archivo anterior; nunca queda vacío ni a medias. /
+  Atomic backup restore: the backup is fully staged and verified
+  before replacing the archive, and if Android closes the app
+  mid-replacement, startup either completes the swap or recovers the
+  previous archive; it is never left empty or half-written.
+- Límites de importación coherentes con la exportación: la copia
+  máxima que la app exporta (32 estaciones × 13 series) se puede
+  restaurar. / Import limits consistent with export: the largest
+  backup the app exports (32 stations × 13 series) can be restored.
+
 ## [3.25] - 2026-12-16
 
 ### Cambiado / Changed
