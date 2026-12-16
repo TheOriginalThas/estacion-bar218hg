@@ -42,7 +42,7 @@ public class TestForecast {
     }
 
     public static void main(String[] args) {
-        TimeZone.setDefault(TimeZone.getTimeZone("Europe/Madrid"));
+        TimeZone.setDefault(TimeZone.getTimeZone("Europe/Paris"));
 
         // Anticiclón del boceto aprobado
         ForecastModel.Output o = ForecastModel.predict(base(), null);

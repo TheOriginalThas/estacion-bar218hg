@@ -469,14 +469,13 @@ public class TestArchive {
         arh.merge(0, bt, ba, bb, true, false);
         java.io.ByteArrayOutputStream samplesOut =
                 new java.io.ByteArrayOutputStream();
-        arh.exportBackup(samplesOut, null);
         boolean samplesRejected = false;
         try {
-            ard.readBackup(new java.io.ByteArrayInputStream(
-                    samplesOut.toByteArray()));
+            arh.exportBackup(samplesOut, null);
         } catch (Exception e) { samplesRejected = true; }
-        check(samplesRejected,
-                "limite: mas de 2.000.000 de muestras rechazadas");
+        check(samplesRejected && samplesOut.size() == 0,
+                "limite v4.1: exportar mas de 2.000.000 de muestras "
+                + "se rechaza sin escribir nada");
 
         // ---- v3.26: restauracion interrumpida se recupera ----
         // a) Sin diario (version anterior): archivo apartado y vacio.
@@ -492,8 +491,13 @@ public class TestArchive {
                 new File(asideF, "estaciones")),
                 "interrupcion: se simula el apartado sin diario");
         Archive arf2 = new Archive(dirF);
-        check(arf2.load(0).n == 1 && arf2.load(0).a[0] == 210,
-                "interrupcion sin diario: original recuperado al arrancar");
+        check(arf2.load(0).n == 0
+                && "respaldo_previo_1".equals(arf2.pendingRestoreBackup()),
+                "sin diario v4.1: no resucita solo, se ofrece restaurar");
+        check(arf2.restorePendingBackup()
+                && arf2.load(0).n == 1 && arf2.load(0).a[0] == 210
+                && arf2.pendingRestoreBackup() == null,
+                "sin diario v4.1: restauracion ofrecida verifica y entra");
         // b) Con diario en fase apartado y copia preparada verificada:
         // se completa el cambio al arrancar.
         File staging = new File(dirF, "restauracion_en_curso");
@@ -530,6 +534,111 @@ public class TestArchive {
         Archive arf4 = new Archive(dirF);
         check(arf4.load(0).n == 2 && !staging.exists(),
                 "interrupcion antes de sustituir: original intacto");
+
+        // ---- v4.1: fusionar cuenta solo lo guardado ----
+        File dirI = new File(args[0] + "-i");
+        dirI.mkdirs();
+        for (File f : dirI.listFiles()) deleteTree(f);
+        Archive ari = new Archive(dirI);
+        File blocked = new File(dirI,
+                "estaciones/est_bloqueada/serie_0.bin");
+        blocked.mkdirs();
+        Archive.MergeResult failMerge = ari.mergeSeriesWithReport(
+                "est_bloqueada", 0, seriesOf(t0, 200), false);
+        check(!failMerge.written && failMerge.added == 0
+                && failMerge.error != null,
+                "fusion v4.1: si no se guarda, no cuenta como guardado");
+        // Fusion de copia parcial: una estacion entra, otra no.
+        Archive.Backup partialBackup = new Archive.Backup();
+        java.util.Map<Integer, Archive.Series> okSeries =
+                new java.util.HashMap<Integer, Archive.Series>();
+        okSeries.put(0, seriesOf(t0, 210));
+        partialBackup.data.put("est_ok", okSeries);
+        java.util.Map<Integer, Archive.Series> badSeries =
+                new java.util.HashMap<Integer, Archive.Series>();
+        badSeries.put(0, seriesOf(t0, 220));
+        partialBackup.data.put("est_bloqueada", badSeries);
+        partialBackup.totalSamples = 2;
+        Archive.BackupMergeResult partial =
+                ari.importBackupMergeWithReport(partialBackup);
+        check(partial.partial() && partial.added == 1
+                && partial.seriesOk == 1 && partial.seriesFailed == 1
+                && ari.load("est_ok", 0).n == 1,
+                "fusion v4.1: parcial cuenta solo lo guardado y avisa");
+        // Exportar con mas de 32 estaciones: rechazado sin escribir.
+        File dirJ = new File(args[0] + "-j");
+        dirJ.mkdirs();
+        for (File f : dirJ.listFiles()) deleteTree(f);
+        Archive arj = new Archive(dirJ);
+        for (int st = 0; st < 33; st++) {
+            arj.setCurrentStation(String.format("est_%02d", st));
+            arj.merge(0, new long[]{t0}, new int[]{200},
+                    new int[]{50}, true, false);
+        }
+        java.io.ByteArrayOutputStream tooManyOut =
+                new java.io.ByteArrayOutputStream();
+        boolean exportRejected = false;
+        try { arj.exportBackup(tooManyOut, null); }
+        catch (Exception e) { exportRejected = true; }
+        check(exportRejected && tooManyOut.size() == 0,
+                "exportar v4.1: 33 estaciones rechazado sin escribir");
+        // Poda de respaldos: quedan los 2 mas recientes.
+        File dirK = new File(args[0] + "-k");
+        dirK.mkdirs();
+        for (File f : dirK.listFiles()) deleteTree(f);
+        Archive ark = new Archive(dirK);
+        ark.merge(0, new long[]{t0}, new int[]{200},
+                new int[]{50}, true, false);
+        for (int i = 1; i <= 4; i++) {
+            new File(dirK, "respaldo_previo_" + i + "/estaciones")
+                    .mkdirs();
+        }
+        Archive ark2 = new Archive(dirK);
+        int asidesLeft = 0;
+        for (File f : dirK.listFiles()) {
+            if (f.getName().startsWith("respaldo_previo_")) asidesLeft++;
+        }
+        check(asidesLeft == 2
+                && new File(dirK, "respaldo_previo_4").exists()
+                && ark2.load(0).n == 1,
+                "poda v4.1: respaldos limitados a los 2 mas recientes");
+        // Sustituir repetido tambien poda y verifica.
+        for (int i = 0; i < 3; i++) {
+            ark2.importBackupReplace(ark2.readBackup(
+                    new java.io.ByteArrayInputStream(
+                            backupOut.toByteArray())));
+        }
+        asidesLeft = 0;
+        for (File f : dirK.listFiles()) {
+            if (f.getName().startsWith("respaldo_previo_")) asidesLeft++;
+        }
+        check(asidesLeft <= 2 && ark2.totalSamples() > 0,
+                "sustituir v4.1: verificado y respaldos podados");
+        // Diario de verificacion fallida con actual corrupto:
+        // se ofrece el respaldo, no se afirma recuperado.
+        File dirL = new File(args[0] + "-l");
+        dirL.mkdirs();
+        for (File f : dirL.listFiles()) deleteTree(f);
+        Archive arl = new Archive(dirL);
+        arl.merge(0, new long[]{t0}, new int[]{230},
+                new int[]{40}, true, false);
+        File asideL = new File(dirL, "respaldo_previo_9");
+        asideL.mkdirs();
+        new File(dirL, "estaciones").renameTo(
+                new File(asideL, "estaciones"));
+        File corruptSeries = new File(dirL,
+                "estaciones/sin_identificar/serie_0.bin");
+        corruptSeries.getParentFile().mkdirs();
+        java.nio.file.Files.write(corruptSeries.toPath(),
+                "basura".getBytes("UTF-8"));
+        java.nio.file.Files.write(new File(dirL, "restauracion.txt")
+                .toPath(), ("fase=verificacion_fallida\n"
+                + "respaldo=respaldo_previo_9\n").getBytes("UTF-8"));
+        Archive arl2 = new Archive(dirL);
+        check("respaldo_previo_9".equals(arl2.pendingRestoreBackup())
+                && arl2.restorePendingBackup()
+                && arl2.load(0).n == 1 && arl2.load(0).a[0] == 230,
+                "verificacion fallida v4.1: respaldo ofrecido y verificado");
 
         // ---- v2.3: historico cruzando cambio de hora, cota de 1 h ----
         // Otono 2026-10-25: descarga antes (01:30 CEST), durante el
@@ -598,6 +707,16 @@ public class TestArchive {
                 "verificacion: trama de otra longitud no comparable");
 
         System.out.println("TODOS LOS TESTS OK");
+    }
+
+    static Archive.Series seriesOf(long t, int a) {
+        Archive.Series ser = new Archive.Series();
+        ser.tMin = new long[]{t};
+        ser.a = new int[]{a};
+        ser.b = new int[]{50};
+        ser.hist = new boolean[]{true};
+        ser.n = 1;
+        return ser;
     }
 
     static boolean rejectZip(Archive ar, String[][] entries) {
