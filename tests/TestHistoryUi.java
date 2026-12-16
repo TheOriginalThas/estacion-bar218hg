@@ -401,6 +401,48 @@ public class TestHistoryUi {
         check(HistoryUi.viewerRangeDropdownLabel("Semana")
                         .equals("Rango: Semana ▾"),
                 "desplegable rango: Semana entera, sin Sem...");
+        // ---- Selector de presión v3.28 ----
+        check(HistoryUi.pressureShowsStation(HistoryUi.PRESSURE_STATION)
+                        && !HistoryUi.pressureShowsSea(
+                                HistoryUi.PRESSURE_STATION),
+                "presion: modo estacion solo curva de estacion");
+        check(!HistoryUi.pressureShowsStation(HistoryUi.PRESSURE_SEA)
+                        && HistoryUi.pressureShowsSea(
+                                HistoryUi.PRESSURE_SEA),
+                "presion: modo nivel del mar solo esa curva");
+        check(HistoryUi.pressureShowsStation(HistoryUi.PRESSURE_BOTH)
+                        && HistoryUi.pressureShowsSea(
+                                HistoryUi.PRESSURE_BOTH),
+                "presion: modo las dos, ambas curvas");
+        check(HistoryUi.pressureModeOrDefault(HistoryUi.PRESSURE_SEA)
+                        == HistoryUi.PRESSURE_SEA
+                        && HistoryUi.pressureModeOrDefault(99)
+                                == HistoryUi.PRESSURE_BOTH
+                        && HistoryUi.pressureModeOrDefault(-1)
+                                == HistoryUi.PRESSURE_BOTH,
+                "presion: modo guardado invalido vuelve a las dos");
+        check(HistoryUi.pressureNeedsAltitudeNotice(
+                        HistoryUi.PRESSURE_SEA, false, false)
+                        && HistoryUi.pressureNeedsAltitudeNotice(
+                                HistoryUi.PRESSURE_BOTH, false, false),
+                "presion: sin altitud ni corregida, aviso");
+        check(!HistoryUi.pressureNeedsAltitudeNotice(
+                        HistoryUi.PRESSURE_STATION, false, false)
+                        && !HistoryUi.pressureNeedsAltitudeNotice(
+                                HistoryUi.PRESSURE_BOTH, true, false)
+                        && !HistoryUi.pressureNeedsAltitudeNotice(
+                                HistoryUi.PRESSURE_SEA, false, true),
+                "presion: sin aviso si no se pide o se puede calcular");
+        float sea = HistoryUi.seaLevelPressure(951.6f, 640, Float.NaN);
+        check(sea > 1024f && sea < 1029f,
+                "presion: nivel del mar a 640 m suma unos 75 hPa");
+        check(HistoryUi.seaLevelPressure(1013.2f, 0, 15f) == 1013.2f,
+                "presion: a 0 m nivel del mar es la de estacion");
+        check(Float.isNaN(HistoryUi.seaLevelPressure(
+                        951.6f, Integer.MIN_VALUE, Float.NaN))
+                        && Float.isNaN(HistoryUi.seaLevelPressure(
+                                Float.NaN, 640, Float.NaN)),
+                "presion: sin altitud o hueco, NaN sin inventar");
         int[] vOrder = HistoryUi.viewerSensorOrder(has);
         check(vOrder.length == 3 && vOrder[0] == 0 && vOrder[1] == 1
                         && vOrder[2] == 2,
@@ -629,6 +671,43 @@ public class TestHistoryUi {
                         "Dormitorio", false, 0, 0, 0, "°C", 0))
                 .endsWith("Dormitorio: sin datos"),
                 "superpuesto: sin datos en una linea");
+
+        // ---- Altitud y estado restaurado (v3.28) ----
+        check(HistoryUi.altitudeButtonLabel(
+                        HistoryUi.ALTITUDE_NONE)
+                        .equals("Introducir altitud"),
+                "altitud: boton sin valor invita a introducirla");
+        check(HistoryUi.altitudeButtonLabel(640)
+                        .equals("Altitud: 640 m"),
+                "altitud: boton muestra el valor guardado");
+        check(HistoryUi.altitudeButtonLabel(641)
+                        .equals("Altitud: 641 m"),
+                "altitud: al cambiarla el texto cambia con ella");
+        check(HistoryUi.parseAltitude("") == HistoryUi.ALTITUDE_NONE
+                && HistoryUi.parseAltitude("  ")
+                        == HistoryUi.ALTITUDE_NONE
+                && HistoryUi.parseAltitude(null)
+                        == HistoryUi.ALTITUDE_NONE,
+                "altitud: vacio la quita");
+        check(HistoryUi.parseAltitude("640") == 640
+                && HistoryUi.parseAltitude(" 640,4 ") == 640
+                && HistoryUi.parseAltitude("640.6") == 641
+                && HistoryUi.parseAltitude("-12") == -12,
+                "altitud: entero y decimal con coma redondean");
+        check(HistoryUi.parseAltitude("abc")
+                        == HistoryUi.ALTITUDE_INVALID
+                && HistoryUi.parseAltitude("9001")
+                        == HistoryUi.ALTITUDE_INVALID
+                && HistoryUi.parseAltitude("-501")
+                        == HistoryUi.ALTITUDE_INVALID
+                && HistoryUi.parseAltitude("64a0")
+                        == HistoryUi.ALTITUDE_INVALID,
+                "altitud: texto y fuera de rango no valen");
+        check(HistoryUi.indexOrDefault(0, 3, 1) == 0
+                && HistoryUi.indexOrDefault(2, 3, 1) == 2
+                && HistoryUi.indexOrDefault(3, 3, 1) == 1
+                && HistoryUi.indexOrDefault(-1, 3, 1) == 1,
+                "estado restaurado fuera de rango vuelve al defecto");
 
         System.out.println("TestHistoryUi: " + checks
                 + " comprobaciones en verde");
