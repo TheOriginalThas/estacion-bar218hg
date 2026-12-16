@@ -842,6 +842,173 @@ public class TestArchive {
                 && arr.pendingRestoreBackup() == null,
                 "sustituir v4.2: sobre original corrupto entra la copia verificada");
 
+        // ---- v4.3: descarte, vinculacion, migracion, cancelacion ----
+        // Descartar el respaldo pendiente desbloquea Sustituir.
+        File dirS = new File(args[0] + "-s");
+        dirS.mkdirs();
+        for (File f : dirS.listFiles()) deleteTree(f);
+        Archive ars = new Archive(dirS);
+        ars.merge(0, new long[]{t0}, new int[]{100}, new int[]{40},
+                true, false);
+        File asideS = new File(dirS, "respaldo_previo_11");
+        asideS.mkdirs();
+        new File(dirS, "estaciones").renameTo(
+                new File(asideS, "estaciones"));
+        ars = new Archive(dirS);
+        ars.merge(0, new long[]{t0}, new int[]{200}, new int[]{40},
+                true, false);
+        java.nio.file.Files.write(new File(dirS, "restauracion.txt")
+                .toPath(), ("fase=verificacion_fallida\n"
+                + "respaldo=respaldo_previo_11\n").getBytes("UTF-8"));
+        Archive ars2 = new Archive(dirS);
+        check("respaldo_previo_11".equals(ars2.pendingRestoreBackup())
+                && ars2.discardPendingBackup()
+                && ars2.pendingRestoreBackup() == null
+                && !asideS.exists()
+                && !new File(dirS, "restauracion.txt").exists()
+                && ars2.load(0).a[0] == 200,
+                "descartar v4.3: respaldo y diario fuera, actual intacto");
+        check(!ars2.discardPendingBackup(),
+                "descartar v4.3: sin pendiente no descarta nada");
+        // Respaldo pendiente vacio: restaurar no lo da por bueno.
+        File dirT = new File(args[0] + "-t");
+        dirT.mkdirs();
+        for (File f : dirT.listFiles()) deleteTree(f);
+        Archive art = new Archive(dirT);
+        art.merge(0, new long[]{t0}, new int[]{101}, new int[]{40},
+                true, false);
+        new File(dirT, "respaldo_previo_12/estaciones").mkdirs();
+        java.nio.file.Files.write(new File(dirT, "restauracion.txt")
+                .toPath(), ("fase=verificacion_fallida\n"
+                + "respaldo=respaldo_previo_12\n").getBytes("UTF-8"));
+        Archive art2 = new Archive(dirT);
+        check(!art2.restorePendingBackup()
+                && art2.load(0).a[0] == 101
+                && art2.pendingRestoreBackup() != null,
+                "restaurar v4.3: respaldo vacio no se da por verificado");
+        check(art2.discardPendingBackup(),
+                "descartar v4.3: respaldo vacio descartable");
+        // Fase hecha con archivo vacio: no se limpia ni se afirma.
+        File dirU = new File(args[0] + "-u");
+        dirU.mkdirs();
+        for (File f : dirU.listFiles()) deleteTree(f);
+        Archive aru = new Archive(dirU);
+        aru.merge(0, new long[]{t0}, new int[]{102}, new int[]{40},
+                true, false);
+        File asideU = new File(dirU, "respaldo_previo_13");
+        asideU.mkdirs();
+        new File(dirU, "estaciones").renameTo(
+                new File(asideU, "estaciones"));
+        java.nio.file.Files.write(new File(dirU, "restauracion.txt")
+                .toPath(), ("fase=hecha\n"
+                + "respaldo=respaldo_previo_13\n").getBytes("UTF-8"));
+        Archive aru2 = new Archive(dirU);
+        check("respaldo_previo_13".equals(aru2.pendingRestoreBackup())
+                && new File(dirU, "restauracion.txt").exists()
+                && aru2.restorePendingBackup()
+                && aru2.load(0).a[0] == 102,
+                "hecha v4.3: con archivo vacio se ofrece el respaldo");
+        // Fase restaurando interrumpida: respaldo verifica, se ofrece.
+        File dirV = new File(args[0] + "-v");
+        dirV.mkdirs();
+        for (File f : dirV.listFiles()) deleteTree(f);
+        Archive arv = new Archive(dirV);
+        arv.merge(0, new long[]{t0}, new int[]{103}, new int[]{40},
+                true, false);
+        File asideV = new File(dirV, "respaldo_previo_14");
+        asideV.mkdirs();
+        new File(dirV, "estaciones").renameTo(
+                new File(asideV, "estaciones"));
+        java.nio.file.Files.write(new File(dirV, "restauracion.txt")
+                .toPath(), ("fase=restaurando\n"
+                + "respaldo=respaldo_previo_14\nmuestras=1\n")
+                .getBytes("UTF-8"));
+        Archive arv2 = new Archive(dirV);
+        check("respaldo_previo_14".equals(arv2.pendingRestoreBackup())
+                && arv2.restorePendingBackup()
+                && arv2.load(0).a[0] == 103,
+                "restaurando v4.3: interrupcion ofrece y restaura verificado");
+        // Vincular historico importado a la estacion actual.
+        File dirW = new File(args[0] + "-w");
+        dirW.mkdirs();
+        for (File f : dirW.listFiles()) deleteTree(f);
+        Archive arw = new Archive(dirW);
+        arw.merge("est_importada", 0, new long[]{t0, t0 + 60},
+                new int[]{150, 151}, new int[]{40, 41}, true, false);
+        arw.merge("est_importada", 12, new long[]{t0},
+                new int[]{10130}, new int[]{65535}, true, false);
+        arw.merge("est_actual", 0, new long[]{t0 + 120},
+                new int[]{152}, new int[]{42}, true, false);
+        Archive.LinkResult link = arw.linkStation(
+                "est_importada", "est_actual");
+        check(link.linked() && link.added == 3
+                && arw.load("est_actual", 0).n == 3
+                && arw.load("est_actual", 0).a[0] == 150
+                && arw.load("est_actual", 12).n == 1
+                && !new File(dirW,
+                        "estaciones/est_importada").exists(),
+                "vincular v4.3: importado unido y origen eliminado verificado");
+        // Vincular con conflicto: origen conservado.
+        arw.merge("est_otra", 0, new long[]{t0},
+                new int[]{999}, new int[]{40}, true, false);
+        Archive.LinkResult linkBad = arw.linkStation(
+                "est_otra", "est_actual");
+        check(!linkBad.linked() && linkBad.conflicts == 1
+                && new File(dirW, "estaciones/est_otra").isDirectory()
+                && arw.load("est_actual", 0).a[0] == 150,
+                "vincular v4.3: conflicto conserva origen y manda guardado");
+        check(arw.linkStation("est_otra", "sin_identificar").error != null
+                && arw.linkStation("est_actual", "est_actual").error != null,
+                "vincular v4.3: destino desconocido o misma estacion, no");
+        // Migracion antigua corrupta: original conservado.
+        File dirX = new File(args[0] + "-x");
+        dirX.mkdirs();
+        for (File f : dirX.listFiles()) deleteTree(f);
+        java.nio.file.Files.write(new File(dirX, "serie_0.bin").toPath(),
+                "basura".getBytes("UTF-8"));
+        Archive arx = new Archive(dirX);
+        check(arx.migrateLegacy("est_actual") == 0
+                && new File(dirX, "serie_0.bin").exists(),
+                "migracion v4.3: original corrupto no se borra");
+        // Migracion antigua valida: se migra, verifica y se borra.
+        Archive arx2 = new Archive(dirX);
+        arx2.merge("est_origen", 1, new long[]{t0},
+                new int[]{160}, new int[]{40}, true, false);
+        java.nio.file.Files.copy(new File(dirX,
+                        "estaciones/est_origen/serie_1.bin").toPath(),
+                new File(dirX, "serie_1.bin").toPath());
+        check(arx2.migrateLegacy("est_actual") == 1
+                && !new File(dirX, "serie_1.bin").exists()
+                && arx2.load("est_actual", 1).a[0] == 160
+                && new File(dirX, "serie_0.bin").exists(),
+                "migracion v4.3: valida verificada, corrupta conservada");
+        // Exportar cancelado: excepcion y progreso consultado.
+        final boolean[] progressSeen = {false};
+        boolean exportCancelled = false;
+        try {
+            arw.exportBackup(new java.io.ByteArrayOutputStream(), null,
+                    new Archive.ExportListener() {
+                public boolean onProgress(String phase, int done,
+                                          int total) {
+                    progressSeen[0] = true;
+                    return false;
+                }
+            });
+        } catch (Exception e) { exportCancelled = true; }
+        check(exportCancelled && progressSeen[0],
+                "exportar v4.3: cancelable con progreso");
+        java.io.ByteArrayOutputStream csvOut43 =
+                new java.io.ByteArrayOutputStream();
+        int csvRows = arw.exportCsv(csvOut43,
+                java.time.ZoneId.of("UTC"), null, null,
+                new Archive.ExportListener() {
+            public boolean onProgress(String phase, int done, int total) {
+                return true;
+            }
+        });
+        check(csvRows > 0 && csvOut43.size() > 0,
+                "exportar CSV v4.3: con progreso y filas");
+
         // ---- v2.3: historico cruzando cambio de hora, cota de 1 h ----
         // Otono 2026-10-25: descarga antes (01:30 CEST), durante el
         // primer paso (02:30 CEST), segundo paso (02:30 CET) y despues
