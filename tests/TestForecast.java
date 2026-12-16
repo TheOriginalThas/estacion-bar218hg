@@ -1,3 +1,4 @@
+import es.bar218hg.estacion.IceAlert;
 import es.bar218hg.estacion.ForecastModel;
 import java.util.TimeZone;
 
@@ -41,7 +42,7 @@ public class TestForecast {
     }
 
     public static void main(String[] args) {
-        TimeZone.setDefault(TimeZone.getTimeZone("Europe/Paris"));
+        TimeZone.setDefault(TimeZone.getTimeZone("Europe/Madrid"));
 
         // Anticiclón del boceto aprobado
         ForecastModel.Output o = ForecastModel.predict(base(), null);
@@ -190,6 +191,33 @@ public class TestForecast {
                 "día nuevo aporta ~24 casos: " + more);
         check(l2.encode().length() < 2048,
                 "estado sigue <2 KB tras más casos");
+
+        // Alerta de hielo v3.27
+        check(IceAlert.active(false, 1.2, -0.6),
+                "hielo: 1,2 °C rocío -0,6 enciende");
+        check(IceAlert.active(false, 3.0, 1.0),
+                "hielo: límite 3,0/1,0 enciende");
+        check(!IceAlert.active(false, 3.1, 0.0),
+                "hielo: 3,1 no enciende de cero");
+        check(IceAlert.active(true, 3.4, 0.0),
+                "hielo: histéresis mantiene a 3,4");
+        check(!IceAlert.active(true, 3.6, 0.0),
+                "hielo: apaga sobre 3,5");
+        check(IceAlert.active(false, 0.0, 5.0),
+                "hielo: 0 °C enciende aunque rocío alto");
+        check(IceAlert.active(false, -2.0, Double.NaN),
+                "hielo: bajo cero sin rocío enciende");
+        check(!IceAlert.active(false, 2.0, 1.5),
+                "hielo: 2 °C rocío 1,5 no enciende");
+        check(!IceAlert.active(true, Double.NaN, Double.NaN),
+                "hielo: sin dato reciente no se muestra");
+        check(IceAlert.reason(1.2, -0.6)
+                        .equals("Exterior 1,2 °C · rocío -0,6 °C"
+                                + " · escarcha"),
+                "hielo: motivo escarcha");
+        check(IceAlert.reason(-1.0, Double.NaN)
+                        .equals("Exterior -1,0 °C · helada"),
+                "hielo: motivo helada sin rocío");
 
         System.out.println("TestForecast: " + checks + " comprobaciones OK");
     }
