@@ -640,6 +640,208 @@ public class TestArchive {
                 && arl2.load(0).n == 1 && arl2.load(0).a[0] == 230,
                 "verificacion fallida v4.1: respaldo ofrecido y verificado");
 
+        // ---- v4.2: auditoria de la 4.1, robustez de la copia ----
+        // Exportar vacio: rechazado sin escribir (no se puede reabrir).
+        File dirM = new File(args[0] + "-m");
+        dirM.mkdirs();
+        for (File f : dirM.listFiles()) deleteTree(f);
+        Archive arm = new Archive(dirM);
+        java.io.ByteArrayOutputStream emptyOut =
+                new java.io.ByteArrayOutputStream();
+        boolean emptyRejected = false;
+        try { arm.exportBackup(emptyOut, null); }
+        catch (Exception e) { emptyRejected = true; }
+        check(emptyRejected && emptyOut.size() == 0,
+                "exportar v4.2: historico vacio rechazado sin escribir");
+        // Copia con series pero cero muestras: rechazada al leer.
+        java.io.ByteArrayOutputStream zeroOut =
+                new java.io.ByteArrayOutputStream();
+        java.util.zip.ZipOutputStream zeroZip =
+                new java.util.zip.ZipOutputStream(zeroOut);
+        zeroZip.putNextEntry(new java.util.zip.ZipEntry("manifiesto.txt"));
+        zeroZip.write("copia-archivo-bar218hg\nversion=1\n"
+                .getBytes("UTF-8"));
+        zeroZip.closeEntry();
+        zeroZip.putNextEntry(new java.util.zip.ZipEntry(
+                "estaciones/sin_identificar/serie_0.bin"));
+        // Cabecera valida sin muestras, como la escribe encode con n=0.
+        zeroZip.write(new byte[]{'B', 'A', 'R', '2', 2, 0, 0, 0});
+        zeroZip.closeEntry(); zeroZip.finish();
+        boolean zeroRejected = false;
+        try {
+            arm.readBackup(new java.io.ByteArrayInputStream(
+                    zeroOut.toByteArray()));
+        } catch (Exception e) { zeroRejected = true; }
+        check(zeroRejected,
+                "importar v4.2: copia con cero muestras rechazada");
+        // Interrupcion entre apartar el original y actualizar el
+        // diario (fase preparada, original apartado): no se afirma
+        // intacto, se conservan ambas copias y se ofrece el respaldo.
+        File dirN = new File(args[0] + "-n");
+        dirN.mkdirs();
+        for (File f : dirN.listFiles()) deleteTree(f);
+        Archive arn = new Archive(dirN);
+        arn.merge(0, new long[]{t0}, new int[]{215}, new int[]{40},
+                true, false);
+        File asideN = new File(dirN, "respaldo_previo_7");
+        asideN.mkdirs();
+        new File(dirN, "estaciones").renameTo(
+                new File(asideN, "estaciones"));
+        File stagingN = new File(dirN, "restauracion_en_curso");
+        stagingN.mkdirs();
+        java.nio.file.Files.write(new File(stagingN, "COMPLETA").toPath(),
+                "muestras=1\n".getBytes("UTF-8"));
+        java.nio.file.Files.write(new File(dirN, "restauracion.txt")
+                .toPath(), ("fase=preparada\nrespaldo=respaldo_previo_7\n")
+                .getBytes("UTF-8"));
+        Archive arn2 = new Archive(dirN);
+        check("respaldo_previo_7".equals(arn2.pendingRestoreBackup())
+                && stagingN.exists()
+                && new File(dirN, "restauracion.txt").exists()
+                && arn2.load(0).n == 0,
+                "preparada v4.2: original apartado se ofrece, ambas copias quedan");
+        // Mientras haya respaldo pendiente, otra sustitucion se
+        // rechaza sin tocar nada (fusionar sigue disponible).
+        boolean replaceRefused = false;
+        try {
+            arn2.importBackupReplace(arn2.readBackup(
+                    new java.io.ByteArrayInputStream(
+                            backupOut.toByteArray())));
+        } catch (Exception e) { replaceRefused = true; }
+        check(replaceRefused
+                && "respaldo_previo_7".equals(arn2.pendingRestoreBackup())
+                && new File(asideN, "estaciones").isDirectory(),
+                "sustituir v4.2: con respaldo pendiente se rechaza sin tocar");
+        check(arn2.restorePendingBackup()
+                && arn2.load(0).n == 1 && arn2.load(0).a[0] == 215
+                && arn2.pendingRestoreBackup() == null
+                && !stagingN.exists(),
+                "preparada v4.2: respaldo ofrecido restaurado y verificado");
+        // Verificacion fallida con actual valido: no se limpia sola;
+        // al restaurar, lo desplazado se conserva apartado, no se borra.
+        File dirO = new File(args[0] + "-o");
+        dirO.mkdirs();
+        for (File f : dirO.listFiles()) deleteTree(f);
+        Archive aro = new Archive(dirO);
+        aro.merge(0, new long[]{t0}, new int[]{111}, new int[]{40},
+                true, false);
+        File asideO = new File(dirO, "respaldo_previo_8");
+        asideO.mkdirs();
+        new File(dirO, "estaciones").renameTo(
+                new File(asideO, "estaciones"));
+        aro = new Archive(dirO);
+        aro.merge(0, new long[]{t0}, new int[]{222}, new int[]{40},
+                true, false);
+        java.nio.file.Files.write(new File(dirO, "restauracion.txt")
+                .toPath(), ("fase=verificacion_fallida\n"
+                + "respaldo=respaldo_previo_8\n").getBytes("UTF-8"));
+        Archive aro2 = new Archive(dirO);
+        check("respaldo_previo_8".equals(aro2.pendingRestoreBackup())
+                && new File(dirO, "restauracion.txt").exists()
+                && aro2.load(0).a[0] == 222,
+                "verificacion fallida v4.2: no se limpia sola, se ofrece");
+        check(aro2.restorePendingBackup() && aro2.load(0).a[0] == 111,
+                "restaurar v4.2: respaldo verificado en su sitio");
+        boolean displacedKept = false;
+        for (File f : dirO.listFiles()) {
+            if (f.getName().startsWith("respaldo_previo_")
+                    && new File(f, "estaciones").isDirectory()) {
+                Archive displaced = new Archive(f);
+                if (displaced.load(0).n == 1
+                        && displaced.load(0).a[0] == 222) {
+                    displacedKept = true;
+                }
+            }
+        }
+        check(displacedKept,
+                "restaurar v4.2: lo desplazado se conserva, no se borra");
+        // Respaldo pendiente corrupto: restaurar falla sin borrar
+        // nada y el respaldo sigue pendiente con su diario.
+        File dirP = new File(args[0] + "-p");
+        dirP.mkdirs();
+        for (File f : dirP.listFiles()) deleteTree(f);
+        Archive arp = new Archive(dirP);
+        arp.merge(0, new long[]{t0}, new int[]{123}, new int[]{40},
+                true, false);
+        File asideP = new File(dirP,
+                "respaldo_previo_9/estaciones/sin_identificar");
+        asideP.mkdirs();
+        java.nio.file.Files.write(
+                new File(asideP, "serie_0.bin").toPath(),
+                "basura".getBytes("UTF-8"));
+        java.nio.file.Files.write(new File(dirP, "restauracion.txt")
+                .toPath(), ("fase=verificacion_fallida\n"
+                + "respaldo=respaldo_previo_9\n").getBytes("UTF-8"));
+        Archive arp2 = new Archive(dirP);
+        check(!arp2.restorePendingBackup()
+                && "respaldo_previo_9".equals(arp2.pendingRestoreBackup())
+                && arp2.load(0).n == 1 && arp2.load(0).a[0] == 123
+                && new File(asideP, "serie_0.bin").exists()
+                && new File(dirP, "restauracion.txt").exists(),
+                "restaurar v4.2: respaldo corrupto no borra nada y sigue pendiente");
+        // Fase apartado con actual que no es la copia preparada
+        // (muestras distintas): se ofrece el respaldo, no se limpia.
+        File dirQ = new File(args[0] + "-q");
+        dirQ.mkdirs();
+        for (File f : dirQ.listFiles()) deleteTree(f);
+        Archive arq = new Archive(dirQ);
+        arq.merge(0, new long[]{t0}, new int[]{130}, new int[]{40},
+                true, false);
+        File asideQ = new File(dirQ, "respaldo_previo_5");
+        asideQ.mkdirs();
+        new File(dirQ, "estaciones").renameTo(
+                new File(asideQ, "estaciones"));
+        arq = new Archive(dirQ);
+        arq.merge(0, new long[]{t0, t0 + 60},
+                new int[]{140, 141}, new int[]{40, 40}, true, false);
+        File stagingQ = new File(dirQ, "restauracion_en_curso");
+        stagingQ.mkdirs();
+        java.nio.file.Files.write(new File(stagingQ, "COMPLETA").toPath(),
+                "muestras=7\n".getBytes("UTF-8"));
+        java.nio.file.Files.write(new File(dirQ, "restauracion.txt")
+                .toPath(), ("fase=apartado\nrespaldo=respaldo_previo_5\n")
+                .getBytes("UTF-8"));
+        Archive arq2 = new Archive(dirQ);
+        check("respaldo_previo_5".equals(arq2.pendingRestoreBackup())
+                && stagingQ.exists() && arq2.load(0).n == 2,
+                "apartado v4.2: actual distinto de lo preparado, se ofrece respaldo");
+        // Copia cuyas estaciones colisionan al sanear la clave: la
+        // preparacion no verifica y no se toca el archivo.
+        Archive.Backup collide = new Archive.Backup();
+        java.util.Map<Integer, Archive.Series> colA =
+                new java.util.HashMap<Integer, Archive.Series>();
+        colA.put(0, seriesOf(t0, 150));
+        collide.data.put("est_a!", colA);
+        java.util.Map<Integer, Archive.Series> colB =
+                new java.util.HashMap<Integer, Archive.Series>();
+        colB.put(0, seriesOf(t0, 160));
+        collide.data.put("est_a?", colB);
+        collide.totalSamples = 2;
+        boolean collideRejected = false;
+        try { arm.importBackupReplace(collide); }
+        catch (Exception e) { collideRejected = true; }
+        check(collideRejected && arm.totalSamples() == 0
+                && arm.pendingRestoreBackup() == null,
+                "sustituir v4.2: copia que colisiona no toca el archivo");
+        // Sustituir sobre un original corrupto con copia valida:
+        // la copia verifica en su sitio y entra; el corrupto queda
+        // apartado, sin afirmar que se recupero nada.
+        File dirR = new File(args[0] + "-r");
+        dirR.mkdirs();
+        for (File f : dirR.listFiles()) deleteTree(f);
+        File corruptR = new File(dirR,
+                "estaciones/sin_identificar/serie_0.bin");
+        corruptR.getParentFile().mkdirs();
+        java.nio.file.Files.write(corruptR.toPath(),
+                "basura".getBytes("UTF-8"));
+        Archive arr = new Archive(dirR);
+        String asideR = arr.importBackupReplace(arr.readBackup(
+                new java.io.ByteArrayInputStream(backupOut.toByteArray())));
+        check(arr.totalSamples() > 0
+                && new File(dirR, asideR + "/estaciones").isDirectory()
+                && arr.pendingRestoreBackup() == null,
+                "sustituir v4.2: sobre original corrupto entra la copia verificada");
+
         // ---- v2.3: historico cruzando cambio de hora, cota de 1 h ----
         // Otono 2026-10-25: descarga antes (01:30 CEST), durante el
         // primer paso (02:30 CEST), segundo paso (02:30 CET) y despues
