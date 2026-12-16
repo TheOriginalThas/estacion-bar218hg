@@ -8,6 +8,52 @@ All notable changes to this project are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [4.3] - 2026-12-16
+
+### Añadido / Added
+
+- Vincular histórico importado: al cambiar de móvil, el histórico
+  importado se puede unir a la estación actual desde Ajustes →
+  Archivo (y se ofrece tras importar), sin compartir ni necesitar
+  la dirección Bluetooth. La estación de origen solo se elimina
+  tras verificar en disco que todo quedó guardado; con conflictos
+  o fallos se conserva. / Link imported archive: when changing
+  phones, the imported archive can be joined to the current
+  station from Settings → Archive (and is offered after import),
+  without sharing or needing the Bluetooth address. The source
+  station is only removed after verifying on disk that everything
+  was saved; on conflicts or failures it is kept.
+- Descartar el respaldo anterior pendiente, con confirmación, para
+  que una sustitución sin verificar no bloquee «Sustituir» para
+  siempre. / Discard the pending previous backup, with
+  confirmation, so an unverified replace does not block "Replace"
+  forever.
+
+### Corregido / Fixed
+
+- Restauración: un fallo de almacenamiento durante la recuperación
+  ya no puede darla por buena; se validan las series recuperadas
+  una a una en disco y ambas copias se conservan hasta verificar.
+  La restauración del respaldo pendiente va con diario propio.
+  / Restore: a storage failure during recovery can no longer mark
+  it as good; recovered series are validated one by one on disk
+  and both copies are kept until verified. Restoring the pending
+  backup now has its own journal phase.
+- Descarga Bluetooth: «recibido» ya no es «guardado». Si la fusión
+  no se pudo escribir, el canal queda incompleto y reintentable,
+  y la cola no se marca completa. Las migraciones antiguas ya no
+  borran el fichero original hasta verificar el nuevo. / Bluetooth
+  download: "received" is no longer "saved". If the merge could
+  not be written, the channel stays incomplete and retryable, and
+  the queue is not marked complete. Legacy migrations no longer
+  delete the original file until the new one is verified.
+- Exportar copia y CSV en un hilo de trabajo con progreso y
+  cancelación; importar y vincular también fuera del hilo
+  principal. La versión en Ajustes se lee del paquete. / Backup
+  and CSV export on a worker thread with progress and
+  cancellation; import and linking also off the main thread. The
+  version in Settings is read from the package.
+
 ## [4.2] - 2026-12-16
 
 ### Corregido / Fixed

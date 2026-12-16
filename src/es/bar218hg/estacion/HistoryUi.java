@@ -231,10 +231,19 @@ public class HistoryUi {
     public static String incompleteText(String names) {
         return "⚠ Descarga INCOMPLETA de " + names + ": no llegaron "
                 + "todas las tramas. Lo recibido se ha guardado, pero "
-                + "el hueco no se da por bueno: mantengo la conexión; "
-                + "pulsa «Descargar histórico» otra vez y, si se repite, "
-                + "copia el diagnóstico de Ajustes. Lo que siga en la "
-                + "memoria de 7 días de la estación rellenará el hueco.";
+                + "el hueco no se da por bueno: pulsa «Descargar "
+                + "histórico» otra vez y, si se repite, copia el "
+                + "diagnóstico de Ajustes. Lo que siga en la memoria "
+                + "de 7 días de la estación rellenará el hueco.";
+    }
+
+    /** v4.3: llego, pero no se pudo guardar en el archivo. */
+    public static String unsavedText(String names) {
+        return "⚠ El histórico de " + names + " se recibió, pero no "
+                + "se pudo guardar en el archivo (fallo de "
+                + "almacenamiento). No se da por descargado: pulsa "
+                + "«Descargar histórico» otra vez para reintentarlo y, "
+                + "si se repite, copia el diagnóstico de Ajustes.";
     }
 
     public static String joinNames(List<String> names) {

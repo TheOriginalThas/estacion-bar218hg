@@ -709,6 +709,14 @@ public class TestHistoryUi {
                 && HistoryUi.indexOrDefault(-1, 3, 1) == 1,
                 "estado restaurado fuera de rango vuelve al defecto");
 
+        check(HistoryUi.unsavedText("Exterior")
+                        .contains("no se pudo guardar")
+                && HistoryUi.unsavedText("Exterior")
+                        .contains("No se da por descargado")
+                && HistoryUi.unsavedText("Exterior")
+                        .contains("reintentarlo"),
+                "v4.3: aviso recibido sin guardar, reintentable");
+
         System.out.println("TestHistoryUi: " + checks
                 + " comprobaciones en verde");
     }

@@ -29,6 +29,26 @@ public final class HistoryDownloadLogic {
         return !complete && connected && attempt < MAX_ATTEMPTS;
     }
 
+    /**
+     * v4.3: «recibido» no es «guardado». Una descarga solo esta
+     * completa si llegaron todas las tramas Y la fusion quedo
+     * escrita en disco; si el almacenamiento fallo, el canal queda
+     * incompleto y reintentable con el boton.
+     */
+    public static boolean completeAndSaved(boolean receivedComplete,
+                                           boolean saved) {
+        return receivedComplete && saved;
+    }
+
+    /** Estado diario de la cola: completa solo si nada fallo. */
+    public static boolean queueComplete(boolean anyIncomplete,
+                                        boolean anyFailed,
+                                        boolean anyUnsaved,
+                                        boolean anySavedChannel) {
+        return anySavedChannel && !anyIncomplete && !anyFailed
+                && !anyUnsaved;
+    }
+
     /** ¿Se puede desconectar por ahorro tras esta cola? */
     public static boolean mayAutoDisconnect(boolean anyIncomplete,
                                             boolean anyFailed) {

@@ -244,6 +244,18 @@ public class TestHistoryDownload {
                 && !HistoryRequestLogic.sameFrame(95, 100, 100, 100),
                 "identidad trama: start_hour, no sequence repetida");
 
+        // v4.3: recibido no es guardado.
+        check(HistoryDownloadLogic.completeAndSaved(true, true)
+                && !HistoryDownloadLogic.completeAndSaved(true, false)
+                && !HistoryDownloadLogic.completeAndSaved(false, true),
+                "v4.3: completa solo si llego y se guardo");
+        check(HistoryDownloadLogic.queueComplete(false, false, false, true)
+                && !HistoryDownloadLogic.queueComplete(false, false, true, true)
+                && !HistoryDownloadLogic.queueComplete(false, true, false, true)
+                && !HistoryDownloadLogic.queueComplete(true, false, false, true)
+                && !HistoryDownloadLogic.queueComplete(false, false, false, false),
+                "v4.3: cola completa solo sin fallos ni sin guardar");
+
         System.out.println("TestHistoryDownload OK");
     }
 }
