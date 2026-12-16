@@ -531,6 +531,111 @@ public class HistoryUi {
         return "Rango: " + rangeName + " ▾";
     }
 
+    // ---------- Selector de presión del visor (v3.28) ----------
+    // Solo al elegir «Presión»: la fila de sensores (que ahí no
+    // sirve) se sustituye por Estación / Nivel del mar / Las dos.
+    // El archivo guarda la presión de la estación; la de nivel del
+    // mar se calcula al mostrarla (corregida archivada si la hay,
+    // si no fórmula barométrica con la altitud configurada), así
+    // el histórico existente se ve sin migración y los huecos
+    // siguen siendo huecos.
+
+    public static final int PRESSURE_STATION = 0;
+    public static final int PRESSURE_SEA = 1;
+    public static final int PRESSURE_BOTH = 2;
+
+    /** ¿Se dibuja la curva de la estación en este modo? */
+    public static boolean pressureShowsStation(int mode) {
+        return mode == PRESSURE_STATION || mode == PRESSURE_BOTH;
+    }
+
+    /** ¿Se dibuja la curva a nivel del mar en este modo? */
+    public static boolean pressureShowsSea(int mode) {
+        return mode == PRESSURE_SEA || mode == PRESSURE_BOTH;
+    }
+
+    // ---------- Altitud y estado restaurado (v3.28) ----------
+    // El botón de Ajustes mostraba la altitud antigua tras
+    // guardarla: el texto se fijaba al construir la pantalla y
+    // nadie lo refrescaba. Etiqueta y lectura en lógica pura
+    // para poder probarlas sin Android.
+
+    /** Sin altitud configurada (quitarla con el campo vacío). */
+    public static final int ALTITUDE_NONE = Integer.MIN_VALUE;
+    /** Valor escrito que no se puede guardar. */
+    public static final int ALTITUDE_INVALID = Integer.MAX_VALUE;
+
+    /** Texto del botón de altitud en Ajustes, según el valor. */
+    public static String altitudeButtonLabel(int altitudeM) {
+        return altitudeM == ALTITUDE_NONE
+                ? "Introducir altitud"
+                : "Altitud: " + altitudeM + " m";
+    }
+
+    /**
+     * Lee la altitud escrita: vacío = quitarla
+     * (ALTITUDE_NONE), decimal con coma o punto redondeado al
+     * metro, entero entre -500 y 9000. Cualquier otra cosa,
+     * ALTITUDE_INVALID: quien llama avisa sin cerrar el
+     * diálogo, nunca en silencio.
+     */
+    public static int parseAltitude(String text) {
+        if (text == null || text.trim().length() == 0) {
+            return ALTITUDE_NONE;
+        }
+        double v = parseDecimal(text);
+        if (Double.isNaN(v) || v < -500 || v > 9000) {
+            return ALTITUDE_INVALID;
+        }
+        return (int) Math.round(v);
+    }
+
+    /**
+     * Índice guardado (pestaña, parámetro, rango, modo) dentro
+     * de 0..count-1; fuera de rango vuelve al valor por
+     * defecto en vez de romper la pantalla al restaurar.
+     */
+    public static int indexOrDefault(int value, int count,
+                                     int fallback) {
+        return value >= 0 && value < count ? value : fallback;
+    }
+
+    /** Modo válido guardado en preferencias; si no, «Las dos». */
+    public static int pressureModeOrDefault(int mode) {
+        return mode == PRESSURE_STATION || mode == PRESSURE_SEA
+                || mode == PRESSURE_BOTH ? mode : PRESSURE_BOTH;
+    }
+
+    /**
+     * ¿Hay que avisar de que falta la altitud? Solo si el modo
+     * pide nivel del mar, no hay ningún valor de nivel del mar
+     * que mostrar y no hay altitud configurada: sin altitud no
+     * se inventa la corrección. Si la estación archivó presión
+     * corregida, hay valores y no hace falta aviso.
+     */
+    public static boolean pressureNeedsAltitudeNotice(int mode,
+            boolean anySeaValue, boolean altitudeSet) {
+        return pressureShowsSea(mode) && !anySeaValue && !altitudeSet;
+    }
+
+    /**
+     * Presión a nivel del mar por la fórmula barométrica.
+     * altitudeM = Integer.MIN_VALUE (sin configurar) o presión
+     * NaN (hueco) devuelven NaN: no se inventa ningún valor.
+     * tempC NaN usa 15 °C, como hasta ahora.
+     */
+    public static float seaLevelPressure(float p, int altitudeM,
+                                         float tempC) {
+        if (Float.isNaN(p) || altitudeM == Integer.MIN_VALUE) {
+            return Float.NaN;
+        }
+        double t = Float.isNaN(tempC) ? 15.0 : tempC;
+        double h = altitudeM;
+        double factor = 1.0 - (0.0065 * h) / (t + 0.0065 * h + 273.15);
+        if (factor <= 0) return Float.NaN;
+        return (float) (p * Math.pow(factor, -5.257));
+    }
+
     /**
      * Orden de los sensores al desplegar (v3.16): interior y
      * canales con sensor/nombre/datos en orden; los canales sin

@@ -124,6 +124,13 @@ public class MainActivity extends Activity implements BleManager.Listener {
     // v3.8: sensores a comparar, estación y rango en desplegables
     // de una fila fija, sin scroll lateral que corte los nombres.
     private Button sensorsDropdownButton;
+    // v3.28: selector de presión (solo con el parámetro Presión,
+    // en el sitio de la fila de sensores).
+    private LinearLayout pressureModeRow;
+    private final List<Button> pressureModeButtons =
+            new ArrayList<Button>();
+    private TextView pressureNotice;
+    private int pressureMode = HistoryUi.PRESSURE_BOTH;
     private PopupWindow sensorsPopup;
     private final java.util.Map<Integer, Button> sensorPopupItems =
             new java.util.HashMap<Integer, Button>();
@@ -158,6 +165,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
     private LinearLayout devicesSection;
     private Button devicesToggle;
     private Button settingsButton;   // v3.18: Ajustes abajo
+    private Button altitudeButton;   // v3.28: texto al día
     private boolean devicesVisible = true;
     private final java.util.Map<Integer, String> sensorNames =
             new java.util.HashMap<Integer, String>();
@@ -347,7 +355,8 @@ public class MainActivity extends Activity implements BleManager.Listener {
         loadStationNames();
         loadSensorPrefs();
         SharedPreferences prefsMode = getSharedPreferences(PREFS, MODE_PRIVATE);
-        batteryMode = prefsMode.getInt("modo_bateria", MODE_OPEN);
+        batteryMode = HistoryUi.indexOrDefault(
+                prefsMode.getInt("modo_bateria", MODE_OPEN), 3, MODE_OPEN);
         lastConnectionAt = prefsMode.getLong("ultima_conexion", 0);
         lastDownloadSummary = prefsMode.getString(
                 "ultima_descarga_historico", null);
@@ -954,6 +963,42 @@ public class MainActivity extends Activity implements BleManager.Listener {
         if (settingsButton != null) {
             styleChip(settingsButton, tab == 2, 0);
         }
+        // v3.28: al entrar en cada pestaña, textos al día. El
+        // botón de altitud enseñaba el valor antiguo tras
+        // guardarlo y la línea de última descarga envejecía si
+        // la app seguía abierta al cambiar el día.
+        if (tab == 0) {
+            refreshBatteryBanner();
+        } else if (tab == 1 && chart != null) {
+            refreshViewer();
+            refreshLastDownload();
+        } else if (tab == 2) {
+            refreshAltitudeButton();
+            refreshModeButtons();
+            refreshDiag();
+        }
+    }
+
+    /** Texto del botón de altitud según el valor guardado. */
+    private void refreshAltitudeButton() {
+        if (altitudeButton != null) {
+            altitudeButton.setText(
+                    HistoryUi.altitudeButtonLabel(altitudeApp));
+        }
+    }
+
+    /** Aviso visible breve; nada importante solo en diagnóstico. */
+    private void toast(String msg) {
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+    }
+
+    /** Aviso visible que hay que leer y confirmar. */
+    private void showMessage(String title, String msg) {
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setMessage(msg)
+                .setPositiveButton("Entendido", null)
+                .show();
     }
 
     /**
@@ -1086,7 +1131,9 @@ public class MainActivity extends Activity implements BleManager.Listener {
         scanButton = headerButton("Buscar", false, new View.OnClickListener() {
             public void onClick(View v) {
                 if (ble.isScanning()) ble.stopScan();
-                else {
+                else if (!ble.isEnabled()) {
+                    toast("Activa el Bluetooth primero.");
+                } else {
                     userDisconnected = false;
                     setDevicesVisible(true);
                     startScanFlow();
@@ -1349,6 +1396,44 @@ public class MainActivity extends Activity implements BleManager.Listener {
         });
         viewerCard.addView(sensorsDropdownButton);
 
+        // v3.28: con «Presión» la fila de sensores no sirve; en su
+        // sitio, tres botones iguales Estación / Nivel del mar /
+        // Las dos, sin añadir altura. Solo visibles en Presión.
+        pressureModeRow = row();
+        String[] pressureModes = {"Estación", "Nivel del mar", "Las dos"};
+        for (int i = 0; i < pressureModes.length; i++) {
+            final int mi = i;
+            Button b = headerButton(pressureModes[i], true,
+                    new View.OnClickListener() {
+                public void onClick(View v) {
+                    pressureMode = mi;
+                    getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                            .putInt("visor_presion_modo", mi).apply();
+                    refreshViewer();
+                }
+            });
+            b.setSingleLine(true);
+            b.setEllipsize(null);
+            b.setPadding(dp(4), dp(12), dp(4), dp(12));
+            b.setTextSize(13); // uniforme con la fila de parámetros
+            // «Nivel del mar» es la etiqueta larga: autoajuste
+            // acotado para que nunca se corte en vertical.
+            b.setAutoSizeTextTypeUniformWithConfiguration(
+                    10, 13, 1, android.util.TypedValue.COMPLEX_UNIT_SP);
+            pressureModeButtons.add(b);
+            pressureModeRow.addView(b);
+        }
+        pressureModeRow.setVisibility(View.GONE);
+        viewerCard.addView(pressureModeRow);
+
+        // Aviso solo si se pide nivel del mar y no se puede
+        // calcular por falta de altitud (v3.28): no se inventa.
+        pressureNotice = text("", 13, false);
+        pressureNotice.setTextColor(Color.rgb(255, 183, 77));
+        pressureNotice.setPadding(dp(7), dp(2), dp(7), dp(6));
+        pressureNotice.setVisibility(View.GONE);
+        viewerCard.addView(pressureNotice);
+
         // Rango también en desplegable: en fila de cinco, «Semana»
         // salía cortado («Sem...») en vertical.
         rangeDropdownButton = dropdownButton(new View.OnClickListener() {
@@ -1474,7 +1559,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
         buildEditorEntry(hist);
 
         // ---------- Pestana Ajustes ----------
-        TextView versionView = text("Versión 3.27", 16, true);
+        TextView versionView = text("Versión 3.28", 16, true);
         versionView.setTextColor(IconView.CORNFLOWER);
         versionView.setPadding(dp(2), dp(10), dp(2), dp(2));
         settings.addView(versionView);
@@ -1579,10 +1664,8 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 + "el resto de ajustes y verificar después. Nunca escribe "
                 + "a ciegas con ceros sin tu confirmación."));
 
-        Button altitudeButton = ghostButton(
-                altitudeApp == Integer.MIN_VALUE
-                        ? "Introducir altitud"
-                        : "Altitud: " + altitudeApp + " m",
+        altitudeButton = ghostButton(
+                HistoryUi.altitudeButtonLabel(altitudeApp),
                 new View.OnClickListener() {
             public void onClick(View v) { editAltitude(); }
         });
@@ -1605,13 +1688,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 intent.addCategory(Intent.CATEGORY_OPENABLE);
                 intent.setType("text/csv");
                 intent.putExtra(Intent.EXTRA_TITLE, "estacion_bar218hg.csv");
-                externalActivity = true;
-                try {
-                    startActivityForResult(intent, REQ_EXPORT);
-                } catch (Exception e) {
-                    onLog("No se pudo abrir el selector de ficheros: "
-                            + e.getMessage());
-                }
+                launchFilePicker(intent, REQ_EXPORT);
             }
         }));
         exportRow.addView(headerButton("Exportar copia", true,
@@ -1621,13 +1698,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 intent.addCategory(Intent.CATEGORY_OPENABLE);
                 intent.setType("application/zip");
                 intent.putExtra(Intent.EXTRA_TITLE, "estacion_bar218hg_copia.zip");
-                externalActivity = true;
-                try {
-                    startActivityForResult(intent, REQ_BACKUP_EXPORT);
-                } catch (Exception e) {
-                    onLog("No se pudo abrir el selector de ficheros: "
-                            + e.getMessage());
-                }
+                launchFilePicker(intent, REQ_BACKUP_EXPORT);
             }
         }));
         exportRow.addView(headerButton("Importar copia", true,
@@ -1636,13 +1707,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                 intent.addCategory(Intent.CATEGORY_OPENABLE);
                 intent.setType("*/*");
-                externalActivity = true;
-                try {
-                    startActivityForResult(intent, REQ_BACKUP_IMPORT);
-                } catch (Exception e) {
-                    onLog("No se pudo abrir el selector de ficheros: "
-                            + e.getMessage());
-                }
+                launchFilePicker(intent, REQ_BACKUP_IMPORT);
             }
         }));
         settings.addView(exportRow);
@@ -1697,6 +1762,26 @@ public class MainActivity extends Activity implements BleManager.Listener {
         refreshBatteryBanner();
     }
 
+    /**
+     * Abre el selector de ficheros. Si no se puede, aviso
+     * visible y externalActivity vuelve a false: antes el
+     * fallo solo iba al diagnóstico y la app se quedaba
+     * creyendo que había una actividad externa abierta.
+     */
+    private void launchFilePicker(Intent intent, int request) {
+        externalActivity = true;
+        try {
+            startActivityForResult(intent, request);
+        } catch (Exception e) {
+            externalActivity = false;
+            onLog("No se pudo abrir el selector de ficheros: "
+                    + e.getMessage());
+            showMessage("No se pudo abrir el selector de ficheros",
+                    "No se ha exportado ni importado nada. Motivo: "
+                            + e.getMessage());
+        }
+    }
+
     private void setDevicesVisible(boolean visible) {
         devicesVisible = visible;
         if (devicesSection != null) {
@@ -1714,6 +1799,8 @@ public class MainActivity extends Activity implements BleManager.Listener {
             if (n != null && n.trim().length() > 0) sensorNames.put(ch, n);
         }
         altitudeApp = p.getInt("altitud_app", Integer.MIN_VALUE);
+        pressureMode = HistoryUi.pressureModeOrDefault(
+                p.getInt("visor_presion_modo", HistoryUi.PRESSURE_BOTH));
         // Aprendizaje por estación, estado mínimo (<2 KB).
         forecastLearning = null;
         forecastLearningStation = null;
@@ -1746,6 +1833,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
                         ed.apply();
                         refreshLive();
                         refreshViewer();
+                        refreshBatteryBanner();
                     }
                 })
                 .show();
@@ -1754,13 +1842,14 @@ public class MainActivity extends Activity implements BleManager.Listener {
     private void editAltitude() {
         final EditText input = new EditText(this);
         input.setInputType(InputType.TYPE_CLASS_NUMBER
-                | InputType.TYPE_NUMBER_FLAG_SIGNED);
+                | InputType.TYPE_NUMBER_FLAG_SIGNED
+                | InputType.TYPE_NUMBER_FLAG_DECIMAL);
         if (altitudeApp != Integer.MIN_VALUE) {
             input.setText(String.valueOf(altitudeApp));
         }
         input.setHint("Altitud en metros, p. ej. 640");
         input.setSingleLine(true);
-        new AlertDialog.Builder(this)
+        final AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Altitud para corregir la presión")
                 .setMessage("Tu estación no envía presión corregida (llega a "
                         + "0,0 hPa y altitud 0 m). Si introduces la altitud de "
@@ -1769,41 +1858,49 @@ public class MainActivity extends Activity implements BleManager.Listener {
                         + "como calculada por la app. Vacío para quitarla.")
                 .setView(input)
                 .setNegativeButton("Cancelar", null)
-                .setPositiveButton("Guardar", new DialogInterface.OnClickListener() {
-                    public void onClick(DialogInterface d, int w) {
+                .setPositiveButton("Guardar", null)
+                .create();
+        dialog.setOnShowListener(new DialogInterface.OnShowListener() {
+            public void onShow(DialogInterface d) {
+                // Guardar sin cerrar si el valor no vale: antes el
+                // diálogo se cerraba igual y el único aviso iba al
+                // diagnóstico, invisible en Ajustes.
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                        .setOnClickListener(new View.OnClickListener() {
+                    public void onClick(View v) {
                         String t = input.getText().toString().trim();
+                        int h = HistoryUi.parseAltitude(t);
+                        if (h == HistoryUi.ALTITUDE_INVALID) {
+                            input.setError("Altitud no válida: escribe "
+                                    + "un número entre -500 y 9000 m, "
+                                    + "o déjalo vacío para quitarla.");
+                            input.requestFocus();
+                            onLog("Altitud no válida: " + t);
+                            return;
+                        }
+                        altitudeApp = h;
                         SharedPreferences.Editor ed =
                                 getSharedPreferences(PREFS, MODE_PRIVATE).edit();
-                        if (t.length() == 0) {
-                            altitudeApp = Integer.MIN_VALUE;
+                        if (h == HistoryUi.ALTITUDE_NONE) {
                             ed.remove("altitud_app");
                         } else {
-                            try {
-                                int h = Integer.parseInt(t);
-                                if (h < -500 || h > 9000) throw new Exception();
-                                altitudeApp = h;
-                                ed.putInt("altitud_app", h);
-                            } catch (Exception e) {
-                                onLog("Altitud no válida: " + t);
-                                return;
-                            }
+                            ed.putInt("altitud_app", h);
                         }
                         ed.apply();
+                        refreshAltitudeButton();
                         refreshLive();
                         refreshViewer();
+                        dialog.dismiss();
                     }
-                })
-                .show();
+                });
+            }
+        });
+        dialog.show();
     }
 
     /** Presion a nivel del mar calculada por la app (formula barometrica). */
     private float seaLevel(float p, float tempC) {
-        if (Float.isNaN(p) || altitudeApp == Integer.MIN_VALUE) return Float.NaN;
-        double t = Float.isNaN(tempC) ? 15.0 : tempC;
-        double h = altitudeApp;
-        double factor = 1.0 - (0.0065 * h) / (t + 0.0065 * h + 273.15);
-        if (factor <= 0) return Float.NaN;
-        return (float) (p * Math.pow(factor, -5.257));
+        return HistoryUi.seaLevelPressure(p, altitudeApp, tempC);
     }
 
     private String channelName(int ch) {
@@ -2983,6 +3080,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 ? "solo al abrir la app"
                 : mode == MODE_FOREGROUND ? "mientras la app esta abierta"
                 : "mantener conectado"));
+        refreshModeButtons();
         refreshBatteryBanner();
     }
 
@@ -3881,6 +3979,8 @@ public class MainActivity extends Activity implements BleManager.Listener {
                             + "histórico.", true);
                 }
                 onLog("Permisos Bluetooth denegados: sin ellos no se puede buscar la estación");
+                toast("Sin permisos Bluetooth no se puede buscar "
+                        + "la estación.");
             }
         }
     }
@@ -3895,6 +3995,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
                         + "histórico.", true);
             }
             onLog("Este móvil no tiene Bluetooth");
+            toast("Este móvil no tiene Bluetooth.");
             return;
         }
         if (!ble.isEnabled()) {
@@ -4160,8 +4261,11 @@ public class MainActivity extends Activity implements BleManager.Listener {
                         sensorNames);
                 out.close();
                 onLog("CSV exportado: " + rows + " muestras");
+                toast("CSV exportado: " + rows + " muestras.");
             } catch (Exception e) {
                 onLog("Fallo al exportar CSV: " + e.getMessage());
+                showMessage("No se pudo exportar el CSV",
+                        "Motivo: " + e.getMessage());
             }
         } else if (requestCode == REQ_BACKUP_EXPORT) {
             try {
@@ -4172,8 +4276,12 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 out.close();
                 onLog("Copia del archivo exportada: " + series + " series, "
                         + archive.totalSamples() + " muestras");
+                toast("Copia exportada: " + series + " series, "
+                        + archive.totalSamples() + " muestras.");
             } catch (Exception e) {
                 onLog("Fallo al exportar la copia: " + e.getMessage());
+                showMessage("No se pudo exportar la copia",
+                        "Motivo: " + e.getMessage());
             }
         } else if (requestCode == REQ_BACKUP_IMPORT) {
             try {
@@ -4228,13 +4336,17 @@ public class MainActivity extends Activity implements BleManager.Listener {
     private void applyImport(boolean replace) {
         if (pendingBackup == null) return;
         try {
+            String result;
             if (replace) {
                 String aside = archive.importBackupReplace(pendingBackup);
-                onLog("Archivo sustituido por la copia. El anterior quedó "
-                        + "apartado en " + aside);
+                result = "Archivo sustituido por la copia. El anterior "
+                        + "quedó apartado dentro de la app.";
+                onLog(result + " Apartado en " + aside);
             } else {
                 int added = archive.importBackupMerge(pendingBackup);
-                onLog("Copia fusionada: " + added + " muestras nuevas");
+                result = "Copia fusionada: " + added
+                        + " muestras nuevas.";
+                onLog(result);
             }
             SharedPreferences.Editor ed =
                     getSharedPreferences(PREFS, MODE_PRIVATE).edit();
@@ -4244,8 +4356,11 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 ed.putString("nombre_" + e.getKey(), e.getValue());
             }
             ed.apply();
+            toast(result);
         } catch (Exception e) {
             onLog("Fallo al importar la copia: " + e.getMessage());
+            showMessage("No se pudo importar la copia",
+                    "Motivo: " + e.getMessage());
         }
         pendingBackup = null;
         refreshStationDropdown();
@@ -4415,6 +4530,10 @@ public class MainActivity extends Activity implements BleManager.Listener {
             }
         }
         refreshBatteryBanner();
+        refreshAltitudeButton();
+        refreshModeButtons();
+        refreshButtons();
+        refreshLastDownload();
         if (iceAlertOn) startIceBlink();
     }
 
@@ -4485,12 +4604,14 @@ public class MainActivity extends Activity implements BleManager.Listener {
 
     private void restoreUiState(Bundle saved) {
         if (saved == null) return;
-        viewerParam = saved.getInt("param", viewerParam);
+        viewerParam = HistoryUi.indexOrDefault(
+                saved.getInt("param", viewerParam), 3, 0);
         boolean[] chans = saved.getBooleanArray("canales");
         if (chans != null && chans.length == viewerChannels.length) {
             System.arraycopy(chans, 0, viewerChannels, 0, chans.length);
         }
-        viewerRange = saved.getInt("rango", viewerRange);
+        viewerRange = HistoryUi.indexOrDefault(
+                saved.getInt("rango", viewerRange), RANGES.length, 1);
         String st = saved.getString("estacion_visor");
         if (st != null) viewerStation = st;
         historySelection = saved.getInt("canal_descarga", historySelection);
@@ -4502,7 +4623,8 @@ public class MainActivity extends Activity implements BleManager.Listener {
             chart.setRange(RANGES[viewerRange]);
             chart.restoreWindow(saved.getDoubleArray("ventana"));
         }
-        switchTab(saved.getInt("tab", 0));
+        switchTab(HistoryUi.indexOrDefault(
+                saved.getInt("tab", 0), 3, 0));
     }
 
     protected void onDestroy() {
@@ -4711,6 +4833,8 @@ public class MainActivity extends Activity implements BleManager.Listener {
         } else {
             onLog("El dispositivo elegido no expone el servicio "
                     + "BAR218HG: no se guarda como estación conocida");
+            toast("Ese dispositivo no es una BAR218HG: no se ha "
+                    + "guardado como estación conocida.");
         }
     }
 
@@ -5633,9 +5757,22 @@ public class MainActivity extends Activity implements BleManager.Listener {
             }
             sensorsDropdownButton.setText(
                     HistoryUi.viewerSensorsDropdownLabel(selected));
-            boolean applies = viewerParam != 2;
-            sensorsDropdownButton.setEnabled(applies);
-            sensorsDropdownButton.setAlpha(applies ? 1f : 0.55f);
+            // v3.28: en Presión la fila de sensores se sustituye
+            // por el selector Estación / Nivel del mar / Las dos.
+            boolean pressure = viewerParam == 2;
+            sensorsDropdownButton.setVisibility(
+                    pressure ? View.GONE : View.VISIBLE);
+            if (pressureModeRow != null) {
+                pressureModeRow.setVisibility(
+                        pressure ? View.VISIBLE : View.GONE);
+                for (int i = 0; i < pressureModeButtons.size(); i++) {
+                    styleChip(pressureModeButtons.get(i),
+                            i == pressureMode, 0);
+                }
+            }
+            if (!pressure && pressureNotice != null) {
+                pressureNotice.setVisibility(View.GONE);
+            }
         }
         if (rangeDropdownButton != null) {
             rangeDropdownButton.setText(
@@ -5652,14 +5789,33 @@ public class MainActivity extends Activity implements BleManager.Listener {
         if (viewerParam == 2) {
             title = "Presión (hPa)";
             Archive.Series s = archive.view(viewerStation, Archive.SERIES_PRESSURE);
-            list.add(new ChartView.Series(s.tMin, pressureValues(s, false), s.n,
-                    IconView.CORNFLOWER, "Presión", "hPa"));
+            // v3.28: curvas según el selector. La de nivel del mar
+            // se calcula al mostrarla desde la presión archivada y
+            // la altitud configurada; el histórico existente no
+            // necesita migración y los huecos siguen huecos.
+            if (HistoryUi.pressureShowsStation(pressureMode)) {
+                list.add(new ChartView.Series(s.tMin,
+                        pressureValues(s, false), s.n,
+                        IconView.CORNFLOWER, "Estación", "hPa"));
+            }
             float[] corr = pressureValues(s, true);
             boolean anyCorr = false;
             for (float v : corr) if (!Float.isNaN(v)) { anyCorr = true; break; }
-            if (anyCorr) {
+            if (HistoryUi.pressureShowsSea(pressureMode)) {
                 list.add(new ChartView.Series(s.tMin, corr, s.n,
-                        Color.rgb(255, 183, 77), "A nivel del mar", "hPa"));
+                        Color.rgb(255, 183, 77), "Nivel del mar", "hPa"));
+            }
+            if (pressureNotice != null) {
+                boolean notice = HistoryUi.pressureNeedsAltitudeNotice(
+                        pressureMode, anyCorr,
+                        altitudeApp != Integer.MIN_VALUE);
+                pressureNotice.setText(notice
+                        ? "Sin altitud configurada no se puede calcular "
+                                + "la presión a nivel del mar. "
+                                + "Configúrala en Ajustes."
+                        : "");
+                pressureNotice.setVisibility(
+                        notice ? View.VISIBLE : View.GONE);
             }
         } else {
             title = viewerParam == 0 ? "Temperatura (°C)" : "Humedad (% HR)";
@@ -5760,6 +5916,8 @@ public class MainActivity extends Activity implements BleManager.Listener {
                     diagView.getText().toString()));
             Toast.makeText(this, "Diagnóstico copiado",
                     Toast.LENGTH_SHORT).show();
+        } else {
+            toast("No se pudo copiar el diagnóstico.");
         }
     }
 
