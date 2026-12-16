@@ -73,8 +73,10 @@ public class Archive {
     private static final long MAX_IMPORT_BYTES = 64L * 1024 * 1024;
     private static final long MAX_IMPORT_ENTRY_BYTES = 16L * 1024 * 1024;
     private static final long MAX_IMPORT_MANIFEST_BYTES = 64L * 1024;
-    private static final int MAX_IMPORT_ENTRIES = 256;
     private static final int MAX_IMPORT_STATIONS = 32;
+    // Coherente con la exportacion: manifiesto + 32 estaciones x 13 series.
+    private static final int MAX_IMPORT_ENTRIES =
+            1 + MAX_IMPORT_STATIONS * (SERIES_PRESSURE + 1);
     private static final int MAX_IMPORT_SAMPLES = 2000000;
 
     public static class Series {
@@ -112,6 +114,7 @@ public class Archive {
 
     public Archive(File dir) {
         this.dir = dir;
+        recoverInterruptedRestore();
     }
 
     // ---------------- Estaciones ----------------
@@ -833,42 +836,228 @@ public class Archive {
     }
 
     /**
-     * Sustituye el archivo actual por la copia. Antes aparta el actual
-     * en respaldo_previo_<instante>/ dentro del almacenamiento privado,
-     * para poder volver atras. Devuelve la ruta del respaldo previo.
+     * Sustituye el archivo actual por la copia de forma atomica:
+     * primero prepara y verifica la copia entera en
+     * restauracion_en_curso/ sin tocar el archivo; despues aparta el
+     * actual en respaldo_previo_<instante>/ y renombra el preparado a
+     * su sitio. Un diario (restauracion.txt) marca la fase, de modo
+     * que si Android cierra la app a mitad, al arrancar
+     * recoverInterruptedRestore() completa el cambio o deja el
+     * original intacto: nunca queda el historico vacio ni a medias.
+     * Devuelve el nombre del respaldo previo.
      */
     public synchronized String importBackupReplace(Backup backup) throws Exception {
         flush();
-        File aside = new File(dir, "respaldo_previo_" + System.currentTimeMillis());
+        if (backup == null || backup.data.isEmpty()) {
+            throw new Exception("la copia no contiene ninguna serie");
+        }
+        File staging = stagingDir();
+        File journal = journalFile();
+        deleteTree(staging);
+        journal.delete();
+        String asideName = "respaldo_previo_" + System.currentTimeMillis();
+        File aside = new File(dir, asideName);
+        // 1) Preparar y comprobar la copia entera, sin tocar el archivo.
+        try {
+            int stagedSamples = 0;
+            for (Map.Entry<String, Map<Integer, Series>> e : backup.data.entrySet()) {
+                for (Map.Entry<Integer, Series> se : e.getValue().entrySet()) {
+                    Series ser = se.getValue();
+                    ser.formatVersion = FORMAT_V2;
+                    File f = new File(staging, "estaciones/"
+                            + sanitizeStation(e.getKey())
+                            + "/serie_" + se.getKey() + ".bin");
+                    writeAtomic(f, encode(se.getKey(), ser));
+                    Decoded d = decode(readAll(f), se.getKey());
+                    if (!d.headerOk || d.discardedBytes > 0
+                            || d.series.n != ser.n) {
+                        throw new Exception("la copia preparada no verifica: "
+                                + e.getKey() + " serie " + se.getKey());
+                    }
+                    stagedSamples += d.series.n;
+                }
+            }
+            if (stagedSamples != backup.totalSamples) {
+                throw new Exception("la copia preparada no verifica: muestras");
+            }
+            writeAtomic(new File(staging, "COMPLETA"),
+                    ("muestras=" + stagedSamples + "\n").getBytes("UTF-8"));
+            syncDir(staging);
+        } catch (Exception ex) {
+            deleteTree(staging);
+            throw new Exception("no se pudo preparar la copia ("
+                    + ex.getMessage() + "); no se ha sustituido nada");
+        }
+        writeJournal("preparada", asideName);
+        // 2) Apartar el archivo actual.
         File sd = stationsDir();
-        if (sd.exists()) {
+        boolean hadCurrent = sd.exists();
+        if (hadCurrent) {
             aside.mkdirs();
             if (!sd.renameTo(new File(aside, "estaciones"))) {
+                deleteTree(staging);
+                journal.delete();
                 throw new Exception("no se pudo apartar el archivo actual; "
                         + "no se ha sustituido nada");
             }
             syncDir(dir);
         }
+        writeJournal("apartado", asideName);
+        // 3) Poner el preparado en su sitio (renombrado atomico).
+        if (!new File(staging, "estaciones").renameTo(sd)) {
+            // Volver atras: restaurar el apartado.
+            if (hadCurrent) {
+                new File(aside, "estaciones").renameTo(sd);
+            }
+            deleteTree(staging);
+            journal.delete();
+            syncDir(dir);
+            throw new Exception("no se pudo poner la copia en su sitio; "
+                    + "se ha restaurado el archivo anterior");
+        }
+        syncDir(dir);
+        writeJournal("hecha", asideName);
+        deleteTree(staging);
+        journal.delete();
+        syncDir(dir);
         cache.clear();
-        try {
-            for (Map.Entry<String, Map<Integer, Series>> e : backup.data.entrySet()) {
-                for (Map.Entry<Integer, Series> se : e.getValue().entrySet()) {
-                    Series s = se.getValue();
-                    s.formatVersion = FORMAT_V2;
-                    writeAtomic(fileFor(e.getKey(), se.getKey()),
-                            encode(se.getKey(), s));
-                    cache.put(e.getKey() + "/" + se.getKey(), s);
+        return asideName;
+    }
+
+    private File stagingDir() {
+        return new File(dir, "restauracion_en_curso");
+    }
+
+    private File journalFile() {
+        return new File(dir, "restauracion.txt");
+    }
+
+    private void writeJournal(String phase, String asideName) throws Exception {
+        writeAtomic(journalFile(), ("fase=" + phase + "\nrespaldo="
+                + asideName + "\n").getBytes("UTF-8"));
+    }
+
+    private boolean stationsHasData() {
+        File sd = stationsDir();
+        File[] kids = sd.listFiles();
+        if (kids == null) return false;
+        for (File k : kids) {
+            File[] series = k.listFiles();
+            if (series != null) {
+                for (File f : series) {
+                    if (f.getName().startsWith("serie_")
+                            && f.getName().endsWith(".bin")) return true;
                 }
             }
-        } catch (Exception ex) {
-            // Intentar restaurar el archivo apartado
-            deleteTree(sd);
-            new File(aside, "estaciones").renameTo(sd);
-            cache.clear();
-            throw new Exception("fallo al escribir la copia (" + ex.getMessage()
-                    + "); se ha restaurado el archivo anterior");
         }
-        return aside.getName();
+        return false;
+    }
+
+    /**
+     * Recupera una restauracion interrumpida (Android cerro la app a
+     * mitad de «Reemplazar»), tambien las de versiones anteriores sin
+     * diario: si el archivo quedo vacio y hay un respaldo_previo_*,
+     * se restaura. Con diario: si el cambio no habia empezado, se
+     * descarta lo preparado y el original queda intacto; si el
+     * original ya estaba apartado, se completa el cambio con lo
+     * preparado y verificado, o se restaura el apartado si lo
+     * preparado no estaba completo.
+     */
+    private void recoverInterruptedRestore() {
+        try {
+            File staging = stagingDir();
+            File journal = journalFile();
+            if (!journal.exists()) {
+                if (staging.exists()) deleteTree(staging);
+                if (!stationsHasData()) {
+                    File newest = newestAside();
+                    if (newest != null) {
+                        deleteTree(stationsDir());
+                        if (new File(newest, "estaciones")
+                                .renameTo(stationsDir())) {
+                            syncDir(dir);
+                            integrity.add("Restauracion interrumpida: "
+                                    + "archivo anterior recuperado de "
+                                    + newest.getName());
+                        }
+                    }
+                }
+                return;
+            }
+            String phase = "", asideName = "";
+            for (String line : new String(readAll(journal), "UTF-8")
+                    .split("\n")) {
+                if (line.startsWith("fase=")) phase = line.substring(5).trim();
+                if (line.startsWith("respaldo=")) {
+                    asideName = line.substring(9).trim();
+                }
+            }
+            File aside = asideName.length() > 0
+                    && asideName.indexOf('/') < 0
+                    && asideName.indexOf("..") < 0
+                    ? new File(dir, asideName) : null;
+            boolean stagingComplete = new File(staging, "COMPLETA").exists()
+                    && new File(staging, "estaciones").isDirectory();
+            if (stationsHasData()) {
+                // O no habia empezado el cambio, o ya estaba hecho:
+                // el archivo en su sitio manda; limpiar restos.
+                deleteTree(staging);
+                journal.delete();
+                if ("apartado".equals(phase) || "hecha".equals(phase)) {
+                    integrity.add("Restauracion interrumpida ya aplicada; "
+                            + "restos limpiados");
+                } else {
+                    integrity.add("Restauracion interrumpida antes de "
+                            + "sustituir; archivo original intacto");
+                }
+                return;
+            }
+            // Archivo vacio/ausente a mitad del cambio.
+            deleteTree(stationsDir());
+            if (stagingComplete
+                    && new File(staging, "estaciones")
+                            .renameTo(stationsDir())) {
+                integrity.add("Restauracion interrumpida completada al "
+                        + "arrancar con la copia ya verificada");
+            } else if (aside != null
+                    && new File(aside, "estaciones").isDirectory()
+                    && new File(aside, "estaciones")
+                            .renameTo(stationsDir())) {
+                integrity.add("Restauracion interrumpida: archivo "
+                        + "anterior recuperado de " + asideName);
+            } else {
+                File newest = newestAside();
+                if (newest != null
+                        && new File(newest, "estaciones")
+                                .renameTo(stationsDir())) {
+                    integrity.add("Restauracion interrumpida: archivo "
+                            + "anterior recuperado de " + newest.getName());
+                }
+            }
+            deleteTree(staging);
+            journal.delete();
+            syncDir(dir);
+        } catch (Exception e) {
+            integrity.add("No se pudo comprobar una restauracion "
+                    + "interrumpida: " + e.getMessage());
+        }
+    }
+
+    private File newestAside() {
+        File[] kids = dir.listFiles();
+        File newest = null;
+        if (kids != null) {
+            for (File k : kids) {
+                if (k.isDirectory()
+                        && k.getName().startsWith("respaldo_previo_")
+                        && new File(k, "estaciones").isDirectory()
+                        && (newest == null || k.getName()
+                                .compareTo(newest.getName()) > 0)) {
+                    newest = k;
+                }
+            }
+        }
+        return newest;
     }
 
     private static void deleteTree(File f) {
