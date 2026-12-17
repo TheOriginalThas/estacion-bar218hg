@@ -8,6 +8,18 @@ All notable changes to this project are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [4.9] - 2026-12-17
+
+### Cambiado / Changed
+
+- Al terminar de descargar el histórico, la previsión se
+  recalcula al momento sin la estabilización de 5-15 min
+  (categoría y confianza nuevas); el dato en vivo sigue
+  suavizado. / When a history download finishes, the forecast
+  is recalculated immediately without the 5-15 min
+  stabilisation (new category and confidence); live data
+  stays smoothed.
+
 ## [4.8] - 2026-12-17
 
 ### Añadido / Added
