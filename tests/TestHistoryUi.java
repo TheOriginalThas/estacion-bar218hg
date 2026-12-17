@@ -1,5 +1,6 @@
 import es.bar218hg.estacion.Archive;
 import es.bar218hg.estacion.HistoryUi;
+import es.bar218hg.estacion.UiTextLogic;
 import java.io.File;
 import java.time.Instant;
 import java.util.Arrays;
@@ -387,14 +388,14 @@ public class TestHistoryUi {
         String many = HistoryUi.viewerSensorsDropdownLabel(Arrays.asList(
                 "Interior", "Exterior", "Dormitorio", "Canal 3",
                 "Canal 4", "Canal 5"));
-        check(many.length() <= 44 && many.endsWith("▾")
-                        && many.contains("más"),
-                "desplegable sensores: muchos se resumen sin cortar el ▾");
+        check(many.contains("Canal 5") && !many.contains("más")
+                        && many.endsWith("▾"),
+                "desplegable sensores: todos enteros, sin resumir");
         String longName = HistoryUi.viewerSensorsDropdownLabel(
                 Arrays.asList("Nombre larguisimo del sensor de la cocina"));
-        check(longName.length() <= 44 && longName.endsWith("▾")
-                        && longName.contains("…"),
-                "desplegable sensores: nombre largo recortado con …");
+        check(longName.contains("Nombre larguisimo del sensor de la cocina")
+                        && !longName.contains("…"),
+                "desplegable sensores: nombre largo entero, sin recorte");
         check(HistoryUi.viewerStationDropdownLabel("IDTW218H")
                         .equals("Estación: IDTW218H ▾"),
                 "desplegable estacion en una fila");
@@ -798,6 +799,36 @@ public class TestHistoryUi {
                     && Float.isFinite(HistoryUi.seaLevelPressure(
                             950, 650, Float.POSITIVE_INFINITY)),
                     "B2 presion nivel mar sin Infinity ni altitud imposible");
+        }
+
+        // ---- v4.11 textos nunca cortados ----
+        {
+            String conf = UiTextLogic.confidence("alta", 85, 48);
+            check(conf.contains("85\u00A0%")
+                    && conf.contains("48\u00A0min")
+                    && !conf.contains("85 %"),
+                    "v4.11 confianza: numero y unidad inseparables");
+            check(UiTextLogic.sensorAgeLine(1000000L, 1000000L)
+                    .equals("Valores de ahora."),
+                    "v4.11 edad: ahora sin contradiccion");
+            check(UiTextLogic.sensorAgeLine(1, 1 + 10 * 60000L)
+                    .contains("10\u00A0min, no actuales"),
+                    "v4.11 edad: hace X min no actuales");
+            check(UiTextLogic.batteryLine(true, false)
+                    .contains("correcta")
+                    && UiTextLogic.batteryLine(true, true)
+                    .contains("baja")
+                    && UiTextLogic.batteryLine(false, false).isEmpty(),
+                    "v4.11 bateria en texto claro, sin interrogante");
+            check(UiTextLogic.fittedSp(16, 10.5f, 200, 400) == 10.5f
+                    && UiTextLogic.fittedSp(16, 10.5f, 400, 200) == 16f,
+                    "v4.11 autoajuste acotado y legible");
+            String units = UiTextLogic.keepUnitsTogether(
+                    "936,0 hPa en casa · +2,7 hPa en 6 h · 68 % HR");
+            check(units.contains("936,0\u00A0hPa")
+                    && units.contains("6\u00A0h")
+                    && units.contains("68\u00A0% HR"),
+                    "v4.11 unidades inseparables en motivos");
         }
 
         System.out.println("TestHistoryUi: " + checks
