@@ -214,10 +214,14 @@ public final class Protocol {
     public static String hexSettingsMasked(byte[] b) {
         if (b == null) return "(null)";
         StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < b.length; i++) {
+        int shown = Math.min(b.length, 64);
+        for (int i = 0; i < shown; i++) {
             if (i > 0) sb.append(' ');
             if (i >= 8 && i <= 19) sb.append("XX");
             else sb.append(String.format("%02X", b[i] & 0xFF));
+        }
+        if (b.length > shown) {
+            sb.append(" …(").append(b.length).append(" bytes)");
         }
         return sb.toString();
     }
@@ -236,6 +240,44 @@ public final class Protocol {
         return services != null && services.contains(SERVICE);
     }
 
+    /**
+     * Perfil esperado dentro del servicio propietario (M1).
+     * El protocolo no tiene autenticacion ni bonding posible:
+     * un dispositivo cercano puede anunciar la misma MAC y
+     * clonar estos UUID y la app no puede distinguirlo de la
+     * estacion real. Esto es una limitacion inherente del
+     * protocolo, documentada aqui dentro; no se puede cerrar
+     * sin que la estacion firme nada. Lo razonable que si se
+     * hace: exigir el conjunto completo de caracteristicas
+     * esenciales dentro del servicio propietario, sin
+     * duplicados, antes de guardar identidad, descargar o
+     * sincronizar la hora; ignorar UUID propietarios que
+     * aparezcan en otros servicios; y casar callbacks por
+     * instancia, no solo por UUID. Un clon completo seguiria
+     * pasando: la defensa real es fisica (quien esta cerca).
+     */
+    public static final UUID[] REQUIRED_CHARS = {
+        DEVICE_INFO, COMMAND, TH_INDOOR_CH1_3, PRESSURE, SETTINGS
+    };
+
+    /** counts: UUID -> veces que aparece en el servicio
+     *  propietario. True solo si estan todas las esenciales
+     *  exactamente una vez. */
+    public static boolean stationProfileOk(
+            java.util.Map<UUID, Integer> counts) {
+        if (counts == null) return false;
+        for (UUID required : REQUIRED_CHARS) {
+            Integer n = counts.get(required);
+            if (n == null || n.intValue() != 1) return false;
+        }
+        return true;
+    }
+
+    /** ¿UUID propietario? Solo vale dentro de SERVICE. */
+    public static boolean isProprietary(UUID uuid) {
+        return uuid != null && uuid.toString().endsWith(SUFFIX);
+    }
+
     /** Direccion Bluetooth para registro/diagnostico: nunca en claro. */
     public static String maskedAddress(String address) {
         return address == null ? "(sin direccion)" : "XX:XX:XX:XX:XX:XX";
@@ -243,10 +285,16 @@ public final class Protocol {
 
     public static String hex(byte[] b) {
         if (b == null) return "(null)";
+        // Acotado: una trama enorme de un dispositivo ajeno no
+        // infla el diagnostico (M2/M3).
+        int shown = Math.min(b.length, 64);
         StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < b.length; i++) {
+        for (int i = 0; i < shown; i++) {
             if (i > 0) sb.append(' ');
             sb.append(String.format("%02X", b[i] & 0xFF));
+        }
+        if (b.length > shown) {
+            sb.append(" …(").append(b.length).append(" bytes)");
         }
         return sb.toString();
     }

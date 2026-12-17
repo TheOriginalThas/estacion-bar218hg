@@ -80,6 +80,17 @@ public class Archive {
     private static final int MAX_BACKUP_ENTRIES =
             1 + MAX_BACKUP_STATIONS * (SERIES_PRESSURE + 1);
     private static final int MAX_BACKUP_SAMPLES = 2000000;
+    // M4: cotas del archivo en disco, coherentes con las de
+    // copia: una serie no puede crecer hasta no ser exportable
+    // ni un fichero plantado/corrupto puede tumbar la app al
+    // leerlo entero en memoria.
+    private static final long MAX_SERIES_BYTES =
+            MAX_BACKUP_ENTRY_BYTES;
+    private static final long MAX_JOURNAL_BYTES = 64L * 1024;
+    private static final int MAX_SERIES_SAMPLES = MAX_BACKUP_SAMPLES;
+    private static final int MAX_VERIFY_SAMPLES = 4000000;
+    private static final int MAX_CACHE_SERIES = 64;
+    private static final int MAX_STATION_DIRS = 64;
     // Respaldos previos que se conservan tras sustituir (v4.1): el
     // mas reciente y uno mas, nunca una pila sin limite.
     private static final int MAX_ASIDES_KEPT = 2;
@@ -119,8 +130,15 @@ public class Archive {
         int formatVersion = FORMAT_V2;
 
         void ensure(int cap) {
+            if (cap > MAX_SERIES_SAMPLES) {
+                throw new IllegalStateException(
+                        "serie demasiado grande");
+            }
             if (tMin.length >= cap) return;
-            int c = Math.max(cap, Math.max(16, tMin.length * 2));
+            int grown = tMin.length > MAX_SERIES_SAMPLES / 2
+                    ? MAX_SERIES_SAMPLES : tMin.length * 2;
+            int c = Math.min(MAX_SERIES_SAMPLES,
+                    Math.max(cap, Math.max(16, grown)));
             tMin = Arrays.copyOf(tMin, c);
             a = Arrays.copyOf(a, c);
             b = Arrays.copyOf(b, c);
@@ -138,7 +156,27 @@ public class Archive {
 
     private final File dir;
     private String currentStation = UNKNOWN_STATION;
-    private final Map<String, Series> cache = new HashMap<String, Series>();
+    private final Map<String, Series> cache =
+            new java.util.LinkedHashMap<String, Series>();
+
+    /** Cache acotada (M4): al pasar de MAX_CACHE_SERIES se
+     *  sueltan las series mas antiguas que no sean de la
+     *  estacion actual; en disco siguen enteras. */
+    private void cachePut(String key, Series s) {
+        cache.remove(key);
+        cache.put(key, s);
+        while (cache.size() > MAX_CACHE_SERIES) {
+            String evict = null;
+            for (String k : cache.keySet()) {
+                if (!k.startsWith(currentStation + "/")) {
+                    evict = k;
+                    break;
+                }
+            }
+            if (evict == null) break;
+            cache.remove(evict);
+        }
+    }
     private final List<String> integrity = new ArrayList<String>();
 
     /** Integridad acotada (v4.7, M5): ultimas 200 lineas. */
@@ -348,6 +386,7 @@ public class Archive {
         File[] kids = sd.listFiles();
         if (kids != null) {
             for (File k : kids) {
+                if (out.size() >= MAX_STATION_DIRS) break;
                 if (k.isDirectory()) out.add(k.getName());
             }
         }
@@ -537,6 +576,9 @@ public class Archive {
     }
 
     private Series loadLocked(String station, int series) {
+        if (series < 0 || series > SERIES_PRESSURE) {
+            return new Series();
+        }
         station = sanitizeStation(station);
         String key = station + "/" + series;
         Series s = cache.get(key);
@@ -608,7 +650,7 @@ public class Archive {
             }
         }
         loadProblems.remove(key);
-        cache.put(key, s);
+        cachePut(key, s);
         return s;
     }
 
@@ -789,9 +831,11 @@ public class Archive {
         }
     }
 
-    private int mergeLocked(String station, int series, long[] t,
-                                  int[] a, int[] b, boolean hist,
-                                  boolean overwrite) {
+    private static Series seriesFromArrays(long[] t, int[] a,
+                                           int[] b, boolean hist) {
+        if (t == null || a == null || b == null
+                || a.length != t.length || b.length != t.length
+                || t.length > MAX_SERIES_SAMPLES) return null;
         Series in = new Series();
         in.ensure(Math.max(1, t.length));
         for (int i = 0; i < t.length; i++) {
@@ -799,6 +843,17 @@ public class Archive {
             in.hist[i] = hist;
         }
         in.n = t.length;
+        return in;
+    }
+
+    private int mergeLocked(String station, int series, long[] t,
+                                  int[] a, int[] b, boolean hist,
+                                  boolean overwrite) {
+        Series in = seriesFromArrays(t, a, b, hist);
+        if (in == null) {
+            lastWriteError = "muestras entrantes no validas";
+            return 0;
+        }
         return mergeSeries(station, series, in, overwrite);
     }
 
@@ -819,13 +874,14 @@ public class Archive {
                                                     int[] a, int[] b,
                                                     boolean hist,
                                                     boolean overwrite) {
-        Series in = new Series();
-        in.ensure(Math.max(1, t.length));
-        for (int i = 0; i < t.length; i++) {
-            in.tMin[i] = t[i]; in.a[i] = a[i]; in.b[i] = b[i];
-            in.hist[i] = hist;
+        Series in = seriesFromArrays(t, a, b, hist);
+        if (in == null) {
+            MergeResult bad = new MergeResult();
+            bad.written = false;
+            bad.error = "muestras entrantes no validas";
+            lastWriteError = bad.error;
+            return bad;
         }
-        in.n = t.length;
         return mergeSeriesWithReport(currentStation, series, in, overwrite);
     }
 
@@ -861,7 +917,26 @@ public class Archive {
                                         boolean overwrite) {
         MergeResult result = new MergeResult();
         station = sanitizeStation(station);
+        // M4: validar antes de copiar/fusionar nada.
+        String invalid = validateIncoming(series, in);
+        if (invalid != null) {
+            result.written = false;
+            result.error = invalid;
+            lastWriteError = invalid;
+            return result;
+        }
         Series s = load(station, series);
+        if ((long) s.n + in.n > MAX_SERIES_SAMPLES
+                && countNewTimestamps(s, in)
+                        > MAX_SERIES_SAMPLES - s.n) {
+            result.written = false;
+            result.error = "la serie superaria el maximo de "
+                    + MAX_SERIES_SAMPLES + " muestras; no se ha "
+                    + "fusionado nada de esta serie";
+            lastWriteError = result.error;
+            addIntegrity(lastWriteError);
+            return result;
+        }
         if (loadProblems.containsKey(station + "/" + series)) {
             result.written = false;
             result.error = "serie no legible sin riesgo ("
@@ -870,11 +945,22 @@ public class Archive {
             lastWriteError = result.error;
             return result;
         }
-        Series out = computeMerge(series, s, in, overwrite, result);
+        Series out;
+        try {
+            out = computeMerge(series, s, in, overwrite, result);
+        } catch (IllegalStateException tooBig) {
+            result.written = false;
+            result.error = tooBig.getMessage();
+            result.added = 0;
+            result.addedWithData = 0;
+            result.completed = 0;
+            lastWriteError = result.error;
+            return result;
+        }
         out.formatVersion = FORMAT_V2;
         try {
             writeAtomic(fileFor(station, series), encode(series, out));
-            cache.put(station + "/" + series, out);
+            cachePut(station + "/" + series, out);
             loadProblems.remove(station + "/" + series);
             bumpGeneration();
             lastWriteError = null;
@@ -894,6 +980,41 @@ public class Archive {
         return result;
     }
 
+    private static String validateIncoming(int series, Series in) {
+        if (series < 0 || series > SERIES_PRESSURE) {
+            return "serie fuera de rango: " + series;
+        }
+        if (in == null || in.n < 0 || in.n > MAX_SERIES_SAMPLES
+                || in.tMin == null || in.a == null || in.b == null
+                || in.hist == null || in.n > in.tMin.length
+                || in.n > in.a.length || in.n > in.b.length
+                || in.n > in.hist.length) {
+            return "muestras entrantes no validas o demasiadas";
+        }
+        for (int i = 0; i < in.n; i++) {
+            if (!plausible(series, in.a[i], in.b[i])) {
+                return "valor imposible en la serie " + series;
+            }
+        }
+        return null;
+    }
+
+    /** Marcas entrantes que no estan ya en la serie. */
+    private static long countNewTimestamps(Series existing,
+                                           Series in) {
+        long fresh = 0;
+        long prev = Long.MIN_VALUE;
+        long[] sorted = Arrays.copyOf(in.tMin, in.n);
+        Arrays.sort(sorted);
+        for (long t : sorted) {
+            if (t == prev) continue;
+            prev = t;
+            if (Arrays.binarySearch(existing.tMin, 0,
+                    existing.n, t) < 0) fresh++;
+        }
+        return fresh;
+    }
+
     /** Fusion pura en memoria, sin tocar disco (v4.4): permite
      *  preparar todas las series y decidir antes de escribir
      *  ninguna (vinculacion todo o nada). */
@@ -909,7 +1030,8 @@ public class Archive {
             }
         });
         Series out = new Series();
-        out.ensure(s.n + in.n);
+        out.ensure((int) Math.min(MAX_SERIES_SAMPLES,
+                (long) s.n + in.n));
         int i = 0, j = 0;
         while (i < s.n || j < order.length) {
             long tt;
@@ -920,45 +1042,34 @@ public class Archive {
                 i++;
             } else if (i >= s.n || in.tMin[order[j]] < s.tMin[i]) {
                 int k = order[j++];
+                // Duplicado entrante: gana el dato real, nunca un
+                // centinela tardio pisa un valor. Sin copiar la
+                // serie por duplicado (M4: era O(n^2)).
+                int inA = in.a[k], inB = in.b[k];
+                boolean inHist = in.hist[k];
                 while (j < order.length
                         && in.tMin[order[j]] == in.tMin[k]) {
                     int dup = order[j++];
-                    // Duplicado entrante: gana el que trae dato real,
-                    // nunca un centinela tardio pisa un valor.
                     int bM = series == SERIES_PRESSURE ? 65535 : NO_HUM;
-                    int mergedA = pick(in.a[k], in.a[dup], false, NO_TEMP);
-                    int mergedB = pick(in.b[k], in.b[dup], false, bM);
-                    if (mergedA != in.a[k] || mergedB != in.b[k]) {
-                        Series tmpIn = in;
-                        // No mutar la serie entrante: sintetizar en
-                        // las variables de salida mas abajo via k=dup
-                        // solo si dup aporta todo; si aporta parte,
-                        // se combinan a/b tras el bucle.
-                        k = dup;
-                        in = copyOf(tmpIn);
-                        in.a[k] = mergedA;
-                        in.b[k] = mergedB;
-                    }
+                    inA = pick(inA, in.a[dup], false, NO_TEMP);
+                    inB = pick(inB, in.b[dup], false, bM);
+                    inHist = inHist && in.hist[dup];
                 }
-                tt = in.tMin[k]; aa = in.a[k]; bb = in.b[k]; hh = in.hist[k];
+                tt = in.tMin[k]; aa = inA; bb = inB; hh = inHist;
                 result.added++;
                 int bMissNew = series == SERIES_PRESSURE ? 65535 : NO_HUM;
                 if (aa != NO_TEMP || bb != bMissNew) result.addedWithData++;
             } else {
                 int k = order[j++];
+                int inA = in.a[k], inB = in.b[k];
+                boolean inHist = in.hist[k];
                 while (j < order.length
                         && in.tMin[order[j]] == in.tMin[k]) {
                     int dup = order[j++];
                     int bM = series == SERIES_PRESSURE ? 65535 : NO_HUM;
-                    int mergedA = pick(in.a[k], in.a[dup], false, NO_TEMP);
-                    int mergedB = pick(in.b[k], in.b[dup], false, bM);
-                    if (mergedA != in.a[k] || mergedB != in.b[k]) {
-                        Series tmpIn = in;
-                        k = dup;
-                        in = copyOf(tmpIn);
-                        in.a[k] = mergedA;
-                        in.b[k] = mergedB;
-                    }
+                    inA = pick(inA, in.a[dup], false, NO_TEMP);
+                    inB = pick(inB, in.b[dup], false, bM);
+                    inHist = inHist && in.hist[dup];
                 }
                 tt = s.tMin[i];
                 int bMissing = series == SERIES_PRESSURE ? 65535 : NO_HUM;
@@ -968,26 +1079,26 @@ public class Archive {
                 // a un valor guardado no cuenta como conflicto: es
                 // simplemente "sin dato" en la estacion.
                 boolean conflict =
-                        (s.a[i] != NO_TEMP && in.a[k] != NO_TEMP
-                                && s.a[i] != in.a[k])
-                        || (s.b[i] != bMissing && in.b[k] != bMissing
-                                && s.b[i] != in.b[k]);
+                        (s.a[i] != NO_TEMP && inA != NO_TEMP
+                                && s.a[i] != inA)
+                        || (s.b[i] != bMissing && inB != bMissing
+                                && s.b[i] != inB);
                 if (conflict && !overwrite) result.conflicts++;
                 boolean completes =
-                        (s.a[i] == NO_TEMP && in.a[k] != NO_TEMP)
-                        || (s.b[i] == bMissing && in.b[k] != bMissing);
+                        (s.a[i] == NO_TEMP && inA != NO_TEMP)
+                        || (s.b[i] == bMissing && inB != bMissing);
                 if (completes && !overwrite) result.completed++;
                 // Ya estaba igual (v3.3): el entrante trae valor y no
                 // aporta nada nuevo ni choca con el archivo.
-                boolean incomingHasData = in.a[k] != NO_TEMP
-                        || in.b[k] != bMissing;
+                boolean incomingHasData = inA != NO_TEMP
+                        || inB != bMissing;
                 if (!overwrite && incomingHasData && !conflict
                         && !completes) {
                     result.unchanged++;
                 }
-                aa = pick(s.a[i], in.a[k], overwrite, NO_TEMP);
-                bb = pick(s.b[i], in.b[k], overwrite, bMissing);
-                hh = s.hist[i] && in.hist[k];
+                aa = pick(s.a[i], inA, overwrite, NO_TEMP);
+                bb = pick(s.b[i], inB, overwrite, bMissing);
+                hh = s.hist[i] && inHist;
                 i++;
             }
             if (out.n > 0 && out.tMin[out.n - 1] == tt) {
@@ -995,6 +1106,10 @@ public class Archive {
                 out.b[out.n - 1] = pick(out.b[out.n - 1], bb, overwrite,
                         series == SERIES_PRESSURE ? 65535 : NO_HUM);
                 continue;
+            }
+            if (out.n >= MAX_SERIES_SAMPLES) {
+                throw new IllegalStateException(
+                        "serie demasiado grande");
             }
             out.tMin[out.n] = tt; out.a[out.n] = aa; out.b[out.n] = bb;
             out.hist[out.n] = hh; out.n++;
@@ -1036,6 +1151,11 @@ public class Archive {
                                              long tMin, int newA, int newB) {
         EditResult r = new EditResult();
         station = sanitizeStation(station);
+        if (series < 0 || series > SERIES_PRESSURE
+                || !plausible(series, newA, newB)) {
+            lastWriteError = "valor de editor no valido";
+            return r;
+        }
         Series s = load(station, series);
         if (loadProblems.containsKey(station + "/" + series)) {
             lastWriteError = "serie no legible sin riesgo; "
@@ -1116,7 +1236,7 @@ public class Archive {
         out.formatVersion = FORMAT_V2;
         try {
             writeAtomic(fileFor(station, series), encode(series, out));
-            cache.put(station + "/" + series, out);
+            cachePut(station + "/" + series, out);
             loadProblems.remove(station + "/" + series);
             bumpGeneration();
             lastWriteError = null;
@@ -1161,12 +1281,7 @@ public class Archive {
                                       Map<String, String> stationNames,
                                       Map<Integer, String> sensorNames)
             throws Exception {
-        GLOBAL_LOCK.lock();
-        try {
-            return exportCsvLocked(out, zone, stationNames, sensorNames);
-        } finally {
-            GLOBAL_LOCK.unlock();
-        }
+        return exportCsvLocked(out, zone, stationNames, sensorNames);
     }
 
     private int exportCsvLocked(java.io.OutputStream out, ZoneId zone,
@@ -1237,6 +1352,10 @@ public class Archive {
     }
 
     private List<String> omittedFromExportLocked() {
+        // M4: lista acotada; miles de ficheros apartados no
+        // inflan el aviso ni el manifiesto.
+        final int maxListed = 200;
+        int[] omittedTotal = {0};
         List<String> out = new ArrayList<String>();
         File sd = stationsDir();
         File[] stations = sd.listFiles();
@@ -1247,7 +1366,11 @@ public class Archive {
                 for (File k : kids) {
                     String n = k.getName();
                     if (!n.matches("serie_[0-9]{1,2}\\.bin")) {
-                        out.add(st.getName() + "/" + n);
+                        omittedTotal[0]++;
+                        if (out.size() < maxListed) {
+                            out.add(shortName(st.getName()
+                                    + "/" + n));
+                        }
                     }
                 }
             }
@@ -1276,23 +1399,81 @@ public class Archive {
                 } else {
                     why = "no forma parte del archivo exportable";
                 }
-                out.add(n + " (" + why + ")");
+                omittedTotal[0]++;
+                if (out.size() < maxListed) {
+                    out.add(shortName(n) + " (" + why + ")");
+                }
             }
         }
         for (Map.Entry<String, String> e : loadProblems.entrySet()) {
-            out.add(e.getKey() + " (" + e.getValue() + ")");
+            omittedTotal[0]++;
+            if (out.size() < maxListed) {
+                out.add(shortName(e.getKey()) + " ("
+                        + shortName(e.getValue()) + ")");
+            }
         }
         Collections.sort(out);
+        if (omittedTotal[0] > out.size()) {
+            out.add("… y " + (omittedTotal[0] - out.size())
+                    + " elemento(s) mas");
+        }
         return out;
     }
 
-    private synchronized Snapshot snapshotAll() {
+    /** Nombre para dialogo/error/manifiesto, acotado (B7). */
+    static String shortName(String name) {
+        if (name == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < name.length() && sb.length() < 120; i++) {
+            char c = name.charAt(i);
+            sb.append(c < 0x20 || c == 0x7F ? ' ' : c);
+        }
+        return name.length() > 120
+                ? sb.toString() + "…" : sb.toString();
+    }
+
+    /** Nombre de estacion del manifiesto, acotado (B7). */
+    static String cleanStationName(String name) {
+        if (name == null) return null;
+        String t = shortName(name).trim();
+        if (t.length() > 60) t = t.substring(0, 60).trim();
+        return t.length() == 0 ? null : t;
+    }
+
+    /**
+     * Foto coherente y acotada (M4): el cerrojo solo se tiene
+     * mientras se copia; validar/escribir la exportacion va
+     * fuera, para que un destino SAF lento no bloquee la UI
+     * que pide series al archivo.
+     */
+    private Snapshot snapshotAll() throws Exception {
+        GLOBAL_LOCK.lock();
+        try {
+            return snapshotAllLocked();
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
+    }
+
+    private Snapshot snapshotAllLocked() throws Exception {
         Snapshot snap = new Snapshot();
-        for (String st : stations()) {
+        List<String> sts = stations();
+        if (sts.size() > MAX_STATION_DIRS) {
+            throw new Exception("el archivo tiene demasiadas "
+                    + "estaciones; no se ha exportado nada");
+        }
+        for (String st : sts) {
             Series[] arr = new Series[SERIES_PRESSURE + 1];
             boolean has = false;
             for (int ser = 0; ser <= SERIES_PRESSURE; ser++) {
-                arr[ser] = copyOf(load(st, ser));
+                Series loaded = load(st, ser);
+                if (snap.samples + loaded.n > MAX_BACKUP_SAMPLES) {
+                    throw new Exception("el archivo supera las "
+                            + MAX_BACKUP_SAMPLES + " muestras que "
+                            + "admite una exportacion; no se ha "
+                            + "exportado nada");
+                }
+                arr[ser] = copyOf(loaded);
                 snap.samples += arr[ser].n;
                 if (arr[ser].n > 0) has = true;
             }
@@ -1318,12 +1499,9 @@ public class Archive {
     public PreparedBackup prepareBackup(
             Map<String, String> stationNames,
             ExportListener listener) throws Exception {
-        GLOBAL_LOCK.lock();
-        try {
-            return prepareBackupLocked(stationNames, listener);
-        } finally {
-            GLOBAL_LOCK.unlock();
-        }
+        // Sin cerrojo global: snapshotAll ya copia bajo cerrojo
+        // y la validacion trabaja sobre la foto (M4).
+        return prepareBackupLocked(stationNames, listener);
     }
 
     private PreparedBackup prepareBackupLocked(
@@ -1338,15 +1516,16 @@ public class Archive {
         for (String st : sts) {
             String name = stationNames != null ? stationNames.get(st) : null;
             man.append("estacion ").append(st);
-            if (name != null) {
-                man.append(' ').append(name.replace('\n', ' ')
-                        .replace('\r', ' '));
+            String clean = cleanStationName(name);
+            if (clean != null) {
+                man.append(' ').append(clean);
             }
             man.append('\n');
         }
         if (snapshot.warning() != null) {
-            man.append("aviso ").append(snapshot.warning()
-                    .replace('\n', ' ')).append('\n');
+            String warn = snapshot.warning().replace('\n', ' ');
+            if (warn.length() > 4000) warn = warn.substring(0, 4000);
+            man.append("aviso ").append(warn).append('\n');
         }
         byte[] manifest = man.toString().getBytes("UTF-8");
         if (manifest.length > MAX_BACKUP_MANIFEST_BYTES) {
@@ -1425,12 +1604,9 @@ public class Archive {
     public ExportResult exportPreparedBackup(PreparedBackup prep,
             java.io.OutputStream out,
             ExportListener listener) throws Exception {
-        GLOBAL_LOCK.lock();
-        try {
-            return exportPreparedBackupLocked(prep, out, listener);
-        } finally {
-            GLOBAL_LOCK.unlock();
-        }
+        // M4: escribir el ZIP fuera del cerrojo global; la foto
+        // ya es coherente y un destino lento no bloquea la UI.
+        return exportPreparedBackupLocked(prep, out, listener);
     }
 
     private ExportResult exportPreparedBackupLocked(PreparedBackup prep,
@@ -1473,19 +1649,22 @@ public class Archive {
 
     public PreparedCsv prepareCsv(ExportListener listener)
             throws Exception {
-        GLOBAL_LOCK.lock();
-        try {
-            return prepareCsvLocked(listener);
-        } finally {
-            GLOBAL_LOCK.unlock();
-        }
+        return prepareCsvLocked(listener);
     }
 
     private PreparedCsv prepareCsvLocked(ExportListener listener)
             throws Exception {
         checkExport(listener, "Comprobando el CSV", 0, 1);
         PreparedCsv prep = new PreparedCsv();
+        // M4: prepareCsv con los mismos topes que la copia
+        // (snapshotAll acota muestras/estaciones); antes un
+        // archivo enorme se copiaba entero sin limite.
         prep.snapshot = snapshotAll();
+        if (prep.snapshot.stationsWithData > MAX_BACKUP_STATIONS) {
+            throw new Exception("el archivo tiene mas de "
+                    + MAX_BACKUP_STATIONS + " estaciones; no se "
+                    + "ha exportado nada");
+        }
         prep.samples = prep.snapshot.samples;
         if (prep.samples == 0 && prep.snapshot.corruptOmitted.isEmpty()) {
             throw new Exception("el historico esta vacio; "
@@ -1500,12 +1679,9 @@ public class Archive {
             Map<String, String> stationNames,
             Map<Integer, String> sensorNames,
             ExportListener listener) throws Exception {
-        GLOBAL_LOCK.lock();
-        try {
-            return exportPreparedCsvLocked(prep, out, zone, stationNames, sensorNames, listener);
-        } finally {
-            GLOBAL_LOCK.unlock();
-        }
+        // M4: fuera del cerrojo global (foto ya coherente).
+        return exportPreparedCsvLocked(prep, out, zone,
+                stationNames, sensorNames, listener);
     }
 
     private ExportResult exportPreparedCsvLocked(PreparedCsv prep,
@@ -1543,7 +1719,9 @@ public class Archive {
                         checkExport(listener, "Exportando CSV",
                                 csvDone, csvTotal);
                     }
-                    Instant inst = Instant.ofEpochSecond(v.tMin[i] * 60);
+                    long tMin = Math.max(-100000000L,
+                            Math.min(100000000L, v.tMin[i]));
+                    Instant inst = Instant.ofEpochSecond(tMin * 60);
                     StringBuilder sb = new StringBuilder();
                     sb.append(csvCell(stName)).append(',');
                     sb.append(fmt.format(LocalDateTime.ofInstant(inst,
@@ -1585,12 +1763,8 @@ public class Archive {
                                       Map<Integer, String> sensorNames,
                                       ExportListener listener)
             throws Exception {
-        GLOBAL_LOCK.lock();
-        try {
-            return exportCsvLocked(out, zone, stationNames, sensorNames, listener);
-        } finally {
-            GLOBAL_LOCK.unlock();
-        }
+        return exportCsvLocked(out, zone, stationNames,
+                sensorNames, listener);
     }
 
     private int exportCsvLocked(java.io.OutputStream out, ZoneId zone,
@@ -1604,7 +1778,7 @@ public class Archive {
 
     private static String csvCell(String s) {
         if (s == null) return "";
-        String t = s;
+        String t = s.length() > 200 ? s.substring(0, 200) : s;
         int i = 0;
         while (i < t.length() && (t.charAt(i) == ' '
                 || t.charAt(i) == '\t')) i++;
@@ -1621,12 +1795,7 @@ public class Archive {
     public int exportBackup(java.io.OutputStream out,
                                          Map<String, String> stationNames)
             throws Exception {
-        GLOBAL_LOCK.lock();
-        try {
-            return exportBackupLocked(out, stationNames);
-        } finally {
-            GLOBAL_LOCK.unlock();
-        }
+        return exportBackupLocked(out, stationNames);
     }
 
     private int exportBackupLocked(java.io.OutputStream out,
@@ -1639,12 +1808,7 @@ public class Archive {
                                          Map<String, String> stationNames,
                                          ExportListener listener)
             throws Exception {
-        GLOBAL_LOCK.lock();
-        try {
-            return exportBackupLocked(out, stationNames, listener);
-        } finally {
-            GLOBAL_LOCK.unlock();
-        }
+        return exportBackupLocked(out, stationNames, listener);
     }
 
     private int exportBackupLocked(java.io.OutputStream out,
@@ -1670,8 +1834,8 @@ public class Archive {
                 int samples = 0;
                 for (Series s : e.getValue().values()) samples += s.n;
                 if (sb.length() > 0) sb.append("; ");
-                String name = names.get(e.getKey());
-                sb.append(name != null ? name : e.getKey())
+                String name = cleanStationName(names.get(e.getKey()));
+                sb.append(name != null ? name : shortName(e.getKey()))
                         .append(": ").append(samples).append(" muestras");
             }
             return sb.toString();
@@ -1699,6 +1863,10 @@ public class Archive {
                 throw new Exception("la copia tiene demasiadas entradas");
             }
             String name = entry.getName();
+            if (name == null || name.length() > 128) {
+                throw new Exception("entrada con nombre demasiado "
+                        + "largo en la copia");
+            }
             // Validar el nombre ANTES de descomprimir el contenido.
             boolean isManifest = name.equals("manifiesto.txt");
             java.util.regex.Matcher m = seriesName.matcher(name);
@@ -1712,23 +1880,23 @@ public class Archive {
                 station = m.group(1);
                 series = Integer.parseInt(m.group(2));
                 if (series > SERIES_PRESSURE) {
-                    throw new Exception("serie fuera de rango en la copia: " + name);
+                    throw new Exception("serie fuera de rango en la copia: " + shortName(name));
                 }
                 Map<Integer, Series> existing = backup.data.get(station);
                 if (existing != null && existing.containsKey(series)) {
-                    throw new Exception("serie repetida en la copia: " + name);
+                    throw new Exception("serie repetida en la copia: " + shortName(name));
                 }
                 if (existing == null
                         && backup.data.size() >= MAX_BACKUP_STATIONS) {
                     throw new Exception("la copia tiene demasiadas estaciones");
                 }
             } else {
-                throw new Exception("entrada no admitida en la copia: " + name);
+                throw new Exception("entrada no admitida en la copia: " + shortName(name));
             }
             long entryLimit = isManifest ? MAX_BACKUP_MANIFEST_BYTES
                     : MAX_BACKUP_ENTRY_BYTES;
             if (entry.getSize() > entryLimit) {
-                throw new Exception("entrada demasiado grande en la copia: " + name);
+                throw new Exception("entrada demasiado grande en la copia: " + shortName(name));
             }
             ByteArrayOutputStream data = new ByteArrayOutputStream();
             long entryBytes = 0;
@@ -1737,7 +1905,7 @@ public class Archive {
                 entryBytes += r;
                 total += r;
                 if (entryBytes > entryLimit) {
-                    throw new Exception("entrada demasiado grande en la copia: " + name);
+                    throw new Exception("entrada demasiado grande en la copia: " + shortName(name));
                 }
                 if (total > MAX_BACKUP_BYTES) {
                     throw new Exception("la copia supera el tamano maximo admitido");
@@ -1751,13 +1919,25 @@ public class Archive {
                         && !text.equals("copia-archivo-bar218hg")) {
                     throw new Exception("el manifiesto no es de una copia BAR218HG");
                 }
-                for (String line : text.split("\n")) {
+                // B7: lineas y nombres acotados; un nombre de
+                // 64 KB no llega ni al dialogo ni a preferencias.
+                String[] lines = text.split("\n");
+                for (int li = 0; li < lines.length && li < 512; li++) {
+                    String line = lines[li];
                     if (line.startsWith("estacion ")) {
                         String rest = line.substring(9).trim();
                         int sp = rest.indexOf(' ');
-                        if (sp > 0 && backup.names.size() < MAX_BACKUP_STATIONS) {
-                            backup.names.put(sanitizeStation(rest.substring(0, sp)),
+                        if (sp > 0 && sp <= 32
+                                && backup.names.size()
+                                        < MAX_BACKUP_STATIONS) {
+                            String key = sanitizeStation(
+                                    rest.substring(0, sp));
+                            String clean = cleanStationName(
                                     rest.substring(sp + 1));
+                            if (clean != null
+                                    && !backup.names.containsKey(key)) {
+                                backup.names.put(key, clean);
+                            }
                         }
                     }
                 }
@@ -1765,7 +1945,7 @@ public class Archive {
             }
             Decoded d = decode(data.toByteArray(), series);
             if (!d.headerOk || d.discardedBytes > 0) {
-                throw new Exception("serie corrupta en la copia: " + name
+                throw new Exception("serie corrupta en la copia: " + shortName(name)
                         + (d.problem != null ? " (" + d.problem + ")" : ""));
             }
             if (backup.totalSamples + d.series.n > MAX_BACKUP_SAMPLES) {
@@ -1791,12 +1971,7 @@ public class Archive {
     /** Fusiona la copia con el archivo actual, sin duplicar.
      *  Devuelve solo las muestras que quedaron guardadas. */
     public int importBackupMerge(Backup backup) {
-        GLOBAL_LOCK.lock();
-        try {
-            return importBackupMergeLocked(backup);
-        } finally {
-            GLOBAL_LOCK.unlock();
-        }
+        return importBackupMergeLocked(backup);
     }
 
     private int importBackupMergeLocked(Backup backup) {
@@ -1807,19 +1982,91 @@ public class Archive {
      *  porque alguna serie no se pudo guardar (v4.1). */
     public BackupMergeResult importBackupMergeWithReport(
             Backup backup) {
-        GLOBAL_LOCK.lock();
-        try {
-            return importBackupMergeWithReportLocked(backup);
-        } finally {
-            GLOBAL_LOCK.unlock();
-        }
+        // Sin cerrojo durante toda la fusion (M4): preflight
+        // bajo cerrojo y cada serie fusiona bajo el suyo.
+        return importBackupMergeWithReportLocked(backup);
     }
 
     private BackupMergeResult importBackupMergeWithReportLocked(
             Backup backup) {
-        // Sin cerrojo durante toda la fusion (v4.6): cada serie se
-        // fusiona bajo su cerrojo y la UI no espera a la copia entera.
         BackupMergeResult result = new BackupMergeResult();
+        if (backup == null || backup.data == null
+                || backup.data.isEmpty()
+                || backup.data.size() > MAX_BACKUP_STATIONS
+                || backup.totalSamples <= 0
+                || backup.totalSamples > MAX_BACKUP_SAMPLES) {
+            result.seriesFailed = 1;
+            result.firstError = "la copia no es valida o supera "
+                    + "los limites; no se ha fusionado nada";
+            return result;
+        }
+        // M4 preflight: si fusionar dejara el archivo por
+        // encima de los limites de copia, se rechaza ANTES de
+        // escribir (antes se fusionaba y solo se avisaba,
+        // dejando un archivo no exportable). Reimportar lo
+        // mismo no suma: se cuentan solo marcas nuevas.
+        GLOBAL_LOCK.lock();
+        try {
+            java.util.Set<String> stationsWithData =
+                    new java.util.HashSet<String>();
+            long existingSamples = 0;
+            for (String st : stations()) {
+                boolean has = false;
+                for (int ser = 0; ser <= SERIES_PRESSURE; ser++) {
+                    int n = load(st, ser).n;
+                    existingSamples += n;
+                    if (n > 0) has = true;
+                }
+                if (has) stationsWithData.add(st);
+            }
+            long projectedSamples = existingSamples;
+            java.util.Set<String> projectedStations =
+                    new java.util.HashSet<String>(stationsWithData);
+            for (Map.Entry<String, Map<Integer, Series>> e
+                    : backup.data.entrySet()) {
+                String station = sanitizeStation(e.getKey());
+                boolean has = false;
+                for (Map.Entry<Integer, Series> se
+                        : e.getValue().entrySet()) {
+                    Series in = se.getValue();
+                    String invalid = validateIncoming(
+                            se.getKey(), in);
+                    if (invalid != null) {
+                        result.seriesFailed = 1;
+                        result.firstError = invalid
+                                + "; no se ha fusionado nada";
+                        return result;
+                    }
+                    if (in.n > 0) has = true;
+                    Series existing = load(station, se.getKey());
+                    projectedSamples +=
+                            countNewTimestamps(existing, in);
+                }
+                if (has) projectedStations.add(station);
+            }
+            if ((projectedSamples > MAX_BACKUP_SAMPLES
+                        && projectedSamples > existingSamples)
+                    || (projectedStations.size()
+                                > MAX_BACKUP_STATIONS
+                        && projectedStations.size()
+                                > stationsWithData.size())) {
+                result.seriesFailed = 1;
+                result.firstError = "fusionar dejaria el archivo "
+                        + "con " + projectedStations.size()
+                        + " estaciones y " + projectedSamples
+                        + " muestras, por encima de los limites "
+                        + "de una copia (" + MAX_BACKUP_STATIONS
+                        + " estaciones, " + MAX_BACKUP_SAMPLES
+                        + " muestras); no se ha fusionado nada. "
+                        + "Vincula estaciones o sustituye en vez "
+                        + "de fusionar.";
+                result.warning = result.firstError;
+                addIntegrity(result.firstError);
+                return result;
+            }
+        } finally {
+            GLOBAL_LOCK.unlock();
+        }
         for (Map.Entry<String, Map<Integer, Series>> e : backup.data.entrySet()) {
             for (Map.Entry<Integer, Series> se : e.getValue().entrySet()) {
                 MergeResult r = mergeSeriesWithReport(
@@ -1838,16 +2085,22 @@ public class Archive {
                 }
             }
         }
-        // v4.6: avisar si la fusion deja un archivo no exportable.
-        Snapshot snap = snapshotAll();
-        if (snap.stationsWithData > MAX_BACKUP_STATIONS
-                || snap.samples > MAX_BACKUP_SAMPLES) {
-            result.warning = "Ojo: tras fusionar, el archivo tiene "
-                    + snap.stationsWithData + " estaciones y "
-                    + snap.samples + " muestras; supera los limites "
-                    + "de una copia (" + MAX_BACKUP_STATIONS
-                    + " estaciones, " + MAX_BACKUP_SAMPLES
-                    + " muestras) y no se podra exportar entero "
+        // Aviso si ya estaba por encima de los limites antes
+        // (archivo legado): la fusion no lo empeoro, pero
+        // sigue sin poder exportarse entero.
+        try {
+            Snapshot snap = snapshotAll();
+            if (snap.stationsWithData > MAX_BACKUP_STATIONS) {
+                result.warning = "Ojo: el archivo tiene "
+                        + snap.stationsWithData + " estaciones; "
+                        + "supera el limite de una copia ("
+                        + MAX_BACKUP_STATIONS + ") y no se podra "
+                        + "exportar entero hasta vincular o "
+                        + "reducir estaciones.";
+            }
+        } catch (Exception overLimit) {
+            result.warning = "Ojo: el archivo supera los limites "
+                    + "de una copia y no se podra exportar entero "
                     + "hasta vincular o reducir estaciones.";
         }
         return result;
@@ -2414,7 +2667,7 @@ public class Archive {
     /** Respaldo que nombra un diario, o null si no se puede leer. */
     private String journalAsideName(File journal) {
         try {
-            for (String line : new String(readAll(journal), "UTF-8")
+            for (String line : new String(readAll(journal, MAX_JOURNAL_BYTES), "UTF-8")
                     .split("\n")) {
                 if (line.startsWith("respaldo=")) {
                     return line.substring(9).trim();
@@ -2842,12 +3095,17 @@ public class Archive {
         if (!stationsRoot.exists()) return out;
         if (!stationsRoot.isDirectory()) return null;
         File[] kids = stationsRoot.listFiles();
-        if (kids == null) return null;
+        if (kids == null || kids.length > MAX_STATION_DIRS) {
+            return null;
+        }
+        long totalSamples = 0;
         for (File station : kids) {
-            if (!station.isDirectory()) return null;
+            if (!station.isDirectory()
+                    || java.nio.file.Files.isSymbolicLink(
+                            station.toPath())) return null;
             if (!station.getName().matches("[a-z0-9_]{1,32}")) return null;
             File[] series = station.listFiles();
-            if (series == null) return null;
+            if (series == null || series.length > 128) return null;
             for (File f : series) {
                 String name = f.getName();
                 if (!name.startsWith("serie_")
@@ -2859,8 +3117,14 @@ public class Archive {
                             || !name.equals("serie_" + ser + ".bin")) {
                         return null;
                     }
+                    if (java.nio.file.Files.isSymbolicLink(
+                            f.toPath())) return null;
                     Decoded d = decode(readAll(f), ser);
                     if (!d.headerOk || d.discardedBytes > 0) return null;
+                    totalSamples += d.series.n;
+                    if (totalSamples > MAX_VERIFY_SAMPLES) {
+                        return null;
+                    }
                     out.put(station.getName() + "/" + ser, d.series);
                 } catch (Exception e) {
                     return null;
@@ -3086,7 +3350,8 @@ public class Archive {
     private String stagedDigest(File staging) {
         try {
             for (String line : new String(readAll(
-                    new File(staging, "COMPLETA")), "UTF-8").split("\n")) {
+                    new File(staging, "COMPLETA"),
+                    MAX_JOURNAL_BYTES), "UTF-8").split("\n")) {
                 if (line.startsWith("huella=")) {
                     return line.substring(7).trim();
                 }
@@ -3099,7 +3364,8 @@ public class Archive {
     private int stagedExpectedSamples(File staging) {
         try {
             for (String line : new String(readAll(
-                    new File(staging, "COMPLETA")), "UTF-8").split("\n")) {
+                    new File(staging, "COMPLETA"),
+                    MAX_JOURNAL_BYTES), "UTF-8").split("\n")) {
                 if (line.startsWith("muestras=")) {
                     return Integer.parseInt(line.substring(9).trim());
                 }
@@ -3186,7 +3452,7 @@ public class Archive {
             String phase = "", asideName = "", displacedName = "";
             String journalDigest = "";
             int journalSamples = -1;
-            for (String line : new String(readAll(journal), "UTF-8")
+            for (String line : new String(readAll(journal, MAX_JOURNAL_BYTES), "UTF-8")
                     .split("\n")) {
                 if (line.startsWith("fase=")) phase = line.substring(5).trim();
                 if (line.startsWith("respaldo=")) {
@@ -3457,10 +3723,31 @@ public class Archive {
 
     private static boolean deleteTree(File f) {
         if (f == null || !f.exists()) return true;
-        File[] kids = f.listFiles();
+        // M4: iterativo, acotado y sin seguir enlaces
+        // simbolicos (un enlace plantado no borra fuera).
+        java.util.ArrayDeque<File> stack =
+                new java.util.ArrayDeque<File>();
+        java.util.List<File> order = new ArrayList<File>();
+        stack.push(f);
+        while (!stack.isEmpty()) {
+            File cur = stack.pop();
+            order.add(cur);
+            if (order.size() > 10000) return false;
+            if (cur.isDirectory()
+                    && !java.nio.file.Files.isSymbolicLink(
+                            cur.toPath())) {
+                File[] kids = cur.listFiles();
+                if (kids != null) {
+                    for (File k : kids) stack.push(k);
+                }
+            }
+        }
         boolean ok = true;
-        if (kids != null) for (File k : kids) ok = deleteTree(k) && ok;
-        return f.delete() && ok;
+        for (int i = order.size() - 1; i >= 0; i--) {
+            File cur = order.get(i);
+            if (cur.exists() && !cur.delete()) ok = false;
+        }
+        return ok && !f.exists();
     }
 
     // ---------------- Tamanos ----------------
@@ -3534,9 +3821,9 @@ public class Archive {
     }
 
     private int totalSamplesLocked() {
-        int total = 0;
+        long total = 0;
         for (String st : stations()) total += totalSamples(st);
-        return total;
+        return (int) Math.min(Integer.MAX_VALUE, total);
     }
 
     public int totalSamples(String station) {
@@ -3588,6 +3875,12 @@ public class Archive {
     // ---- Codificacion ----
 
     static byte[] encode(int series, Series s) {
+        if (s == null || s.n < 0 || s.n > MAX_SERIES_SAMPLES
+                || s.n > s.tMin.length || s.n > s.a.length
+                || s.n > s.b.length || s.n > s.hist.length) {
+            throw new IllegalStateException(
+                    "serie demasiado grande o incompleta");
+        }
         // v4.6: validar TODO antes de producir un solo byte, con los
         // mismos criterios que decode: nunca escribir algo que al
         // releer se truncaria en silencio o que readBackup rechazaria.
@@ -3638,6 +3931,10 @@ public class Archive {
             out.write(rb, 0, rb.length);
             out.write(crc);
         }
+        if (out.size() > MAX_SERIES_BYTES) {
+            throw new IllegalStateException(
+                    "serie codificada demasiado grande");
+        }
         s.lastCrc = crc;
         return out.toByteArray();
     }
@@ -3645,6 +3942,10 @@ public class Archive {
     static Decoded decode(byte[] data, int series) {
         Decoded d = new Decoded();
         Series s = d.series;
+        if (data == null || data.length > MAX_SERIES_BYTES) {
+            d.problem = "serie demasiado grande";
+            return d;
+        }
         if (data.length < 8 || data[0] != 'B' || data[1] != 'A'
                 || data[2] != 'R' || data[3] != '2') {
             d.problem = "cabecera no reconocida";
@@ -3720,6 +4021,11 @@ public class Archive {
                             || !plausible(series, na, nb)) {
                         d.discardedBytes = data.length - save;
                         d.problem = "registro " + s.n + " con valores imposibles";
+                        break;
+                    }
+                    if (s.n >= MAX_SERIES_SAMPLES) {
+                        d.discardedBytes = data.length - save;
+                        d.problem = "serie con demasiadas muestras";
                         break;
                     }
                     t = nt; a = na; b = nb; crc = recCrc;
@@ -3829,13 +4135,35 @@ public class Archive {
     }
 
     private static byte[] readAll(File f) throws Exception {
+        return readAll(f, MAX_SERIES_BYTES);
+    }
+
+    /** Lectura acotada (M4): nunca entero sin limite en memoria. */
+    private static byte[] readAll(File f, long maxBytes)
+            throws Exception {
+        if (f.length() > maxBytes) {
+            throw new java.io.IOException("fichero demasiado "
+                    + "grande (" + f.length() + " bytes, maximo "
+                    + maxBytes + "): " + f.getName());
+        }
         FileInputStream in = new FileInputStream(f);
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        byte[] buf = new byte[8192];
-        int r;
-        while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
-        in.close();
-        return out.toByteArray();
+        try {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            long total = 0;
+            int r;
+            while ((r = in.read(buf)) > 0) {
+                total += r;
+                if (total > maxBytes) {
+                    throw new java.io.IOException("fichero "
+                            + "demasiado grande: " + f.getName());
+                }
+                out.write(buf, 0, r);
+            }
+            return out.toByteArray();
+        } finally {
+            in.close();
+        }
     }
 
     /**

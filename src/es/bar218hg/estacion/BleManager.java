@@ -84,6 +84,35 @@ public class BleManager {
 
     private static final long OP_TIMEOUT_MS = 6000;
     private static final long SCAN_PERIOD_MS = 30000;
+    // M3: cotas frente a un dispositivo ajeno que anuncie
+    // miles de servicios/caracteristicas o encole sin fin.
+    // La estacion real usa un puñado de cada cosa.
+    private static final int MAX_SERVICES = 32;
+    private static final int MAX_CHARS_PER_SERVICE = 64;
+    private static final int MAX_CHARS_TOTAL = 256;
+    private static final int MAX_DESCRIPTORS_SHOWN = 16;
+    private static final int MAX_SUBSCRIBE = 24;
+    private static final int MAX_READS = 8;
+    private static final int MAX_QUEUE = 64;
+    private static final int MAX_FRAME_BYTES = 512;
+    private static final int MAX_DUMP_CHARS = 16384;
+
+    /** Nombre anunciado acotado y sin controles (M3). */
+    static String cleanName(String name) {
+        if (name == null) return null;
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < name.length() && sb.length() < 64; i++) {
+            char c = name.charAt(i);
+            sb.append(c < 0x20 || c == 0x7F ? ' ' : c);
+        }
+        return sb.toString().trim();
+    }
+
+    private static String capLog(String msg) {
+        if (msg == null) return "";
+        return msg.length() > 2000
+                ? msg.substring(0, 2000) + "…" : msg;
+    }
 
     private final Context ctx;
     private final Listener listener;
@@ -369,7 +398,8 @@ public class BleManager {
     private void trace(String msg) {
         long now = System.currentTimeMillis();
         if (traceStartMs == 0) traceStartMs = now;
-        String line = "+" + (now - traceStartMs) + " ms " + msg;
+        String line = "+" + (now - traceStartMs) + " ms "
+                + capLog(msg);
         gattTrace.addLast(line);
         while (gattTrace.size() > 900) gattTrace.removeFirst();
     }
@@ -415,16 +445,20 @@ public class BleManager {
 
     private void log(final String msg) {
         if (shutdown) return;
+        final String capped = capLog(msg);
         handler.post(new Runnable() {
-            public void run() { if (!shutdown) listener.onLog(msg); }
+            public void run() {
+                if (!shutdown) listener.onLog(capped);
+            }
         });
     }
 
     private void status(final String s) {
         if (shutdown) return;
+        final String capped = capLog(s);
         handler.post(new Runnable() {
             public void run() {
-                if (!shutdown) listener.onConnectionChanged(s);
+                if (!shutdown) listener.onConnectionChanged(capped);
             }
         });
     }
@@ -467,7 +501,7 @@ public class BleManager {
                             + " RSSI " + result.getRssi());
                 }
             }
-            if (name != null) s.name = name;
+            if (name != null) s.name = cleanName(name);
             s.rssi = result.getRssi();
             s.lastSeen = System.currentTimeMillis();
             // Reconexion por reescaneo: si buscabamos la estacion, conectar ya
@@ -578,7 +612,7 @@ public class BleManager {
         wantConnected = true;
         reconnectAttempt = 0;
         targetAddress = address;
-        targetName = name;
+        targetName = cleanName(name);
         stopScan();
         BluetoothDevice d;
         try {
@@ -652,6 +686,7 @@ public class BleManager {
 
     /** Huella con sal de una direccion BLE, para no guardarla en claro. */
     public static String addressHash(String salt, String address) {
+        if (!HistoryUi.validSalt(salt) || address == null) return "";
         try {
             java.security.MessageDigest md =
                     java.security.MessageDigest.getInstance("SHA-256");
@@ -676,7 +711,7 @@ public class BleManager {
         hashScanRounds = 0;
         reconnectSalt = salt;
         reconnectHash = hash;
-        targetName = name;
+        targetName = cleanName(name);
         status("Buscando la estación conocida...");
         startScan();
     }
@@ -832,15 +867,59 @@ public class BleManager {
 
     // ---------------- Cola GATT ----------------
 
-    private synchronized void enqueue(Op op) {
+    private synchronized boolean enqueue(Op op) {
         op.id = nextOpId++;
         op.generation = sessionGeneration;
+        // M3: cola acotada. Al rechazar, la op recibe el mismo
+        // fin terminal que si no hubiera arrancado: nada queda
+        // esperando un callback que nunca llegara.
+        if (queue.size() >= MAX_QUEUE) {
+            trace("cola GATT llena (" + MAX_QUEUE
+                    + "); op rechazada: " + op.label);
+            failOp(op, "cola GATT llena");
+            return false;
+        }
         queue.add(op);
         trace("encola op#" + op.id + " " + op.label
                 + " cola=" + queue.size()
                 + " enVuelo=" + (currentOp == null ? "-"
                         : currentOp.label));
         pump();
+        return true;
+    }
+
+    /** Fin terminal de una op que no arranco (o no cupo). */
+    private synchronized void failOp(Op op, String why) {
+        log("No se pudo iniciar: " + op.label + " (" + why + ")");
+        if (op.historyPrepare
+                && historyGate.isCurrent(op.historyToken)) {
+            scheduleHistoryWrite(op.historyToken);
+        }
+        if (op.historyWrite) {
+            if (historyGate.writeFinished(op.historyToken,
+                    false, op.historyFallbackTried)) {
+                enqueueHistoryWrite(true, op.historyToken);
+            } else if (historyGate.pendingToken() == 0) {
+                notifyHistoryWriteDone(op.historyDataType, false,
+                        op.writeStartedAtMs);
+            }
+        }
+        if (op.syncRead) {
+            syncInProgress = false;
+            syncConfirmNeeded("no se pudo iniciar la lectura de la "
+                    + "configuración actual de la estación");
+        }
+        if (op.syncWrite) {
+            syncResult("No se pudo enviar la hora a la estación.", 2);
+        }
+        if (op.syncVerify) {
+            syncResult("Hora " + syncTimeText + " escrita. No se "
+                    + "pudo verificar después que los demás ajustes "
+                    + "quedaran intactos (no se pudo iniciar la relectura).", 1);
+        }
+        if (op.syncSubscribe && syncPhase != SYNC_IDLE) {
+            armSyncIndicationWait();
+        }
     }
 
     private synchronized void pump() {
@@ -896,37 +975,8 @@ public class BleManager {
         trace("inicia op#" + op.id + " " + op.label + " " + detail
                 + " arrancada=" + started + " cola=" + queue.size());
         if (!started) {
-            log("No se pudo iniciar: " + op.label);
             currentOp = null;
-            if (op.historyPrepare
-                    && historyGate.isCurrent(op.historyToken)) {
-                scheduleHistoryWrite(op.historyToken);
-            }
-            if (op.historyWrite) {
-                if (historyGate.writeFinished(op.historyToken,
-                        false, op.historyFallbackTried)) {
-                    enqueueHistoryWrite(true, op.historyToken);
-                } else if (historyGate.pendingToken() == 0) {
-                    notifyHistoryWriteDone(op.historyDataType, false,
-                            op.writeStartedAtMs);
-                }
-            }
-            if (op.syncRead) {
-                syncInProgress = false;
-                syncConfirmNeeded("no se pudo iniciar la lectura de la "
-                        + "configuración actual de la estación");
-            }
-            if (op.syncWrite) {
-                syncResult("No se pudo enviar la hora a la estación.", 2);
-            }
-            if (op.syncVerify) {
-                syncResult("Hora " + syncTimeText + " escrita. No se "
-                        + "pudo verificar después que los demás ajustes "
-                        + "quedaran intactos (no se pudo iniciar la relectura).", 1);
-            }
-            if (op.syncSubscribe && syncPhase != SYNC_IDLE) {
-                armSyncIndicationWait();
-            }
+            failOp(op, "la pila Bluetooth lo rechazo");
             pump();
             return;
         }
@@ -994,44 +1044,132 @@ public class BleManager {
     // ---------------- Activacion tras descubrir servicios ----------------
 
     private synchronized void onServicesReady(BluetoothGatt g) {
+        // M1/M3: descubrimiento acotado y sin duplicados que
+        // sobrescriban. Solo cuentan las caracteristicas dentro
+        // de su servicio esperado; un UUID propietario en otro
+        // servicio (clon parcial) se ignora. La estacion solo se
+        // valida con el perfil completo (ver Protocol).
         StringBuilder dump = new StringBuilder();
-        List<BluetoothGattCharacteristic> toSubscribe = new ArrayList<BluetoothGattCharacteristic>();
-        List<BluetoothGattCharacteristic> toRead = new ArrayList<BluetoothGattCharacteristic>();
-        for (BluetoothGattService svc : g.getServices()) {
-            dump.append("Servicio ").append(Protocol.shortUuid(svc.getUuid())).append('\n');
-            for (BluetoothGattCharacteristic c : svc.getCharacteristics()) {
-                chars.put(c.getUuid(), c);
-                int p = c.getProperties();
-                dump.append("  ").append(Protocol.shortUuid(c.getUuid()));
-                String kn = Protocol.knownName(c.getUuid());
-                if (kn.length() > 0) dump.append(" (").append(kn).append(')');
-                dump.append(" props=").append(propsText(p));
-                boolean hasCccd = false;
-                for (BluetoothGattDescriptor d : c.getDescriptors()) {
-                    dump.append(" desc=").append(Protocol.shortUuid(d.getUuid()));
-                    if (d.getUuid().equals(Protocol.CCCD)) hasCccd = true;
+        List<BluetoothGattCharacteristic> toSubscribe =
+                new ArrayList<BluetoothGattCharacteristic>();
+        List<BluetoothGattCharacteristic> toSubscribeExtra =
+                new ArrayList<BluetoothGattCharacteristic>();
+        List<BluetoothGattCharacteristic> toRead =
+                new ArrayList<BluetoothGattCharacteristic>();
+        java.util.Map<UUID, Integer> proprietaryCounts =
+                new LinkedHashMap<UUID, Integer>();
+        java.util.Set<UUID> seenUuids =
+                new java.util.HashSet<UUID>();
+        int duplicates = 0;
+        int charsSeen = 0;
+        boolean truncated = false;
+        List<BluetoothGattService> services = g.getServices();
+        if (services == null) services =
+                new ArrayList<BluetoothGattService>();
+        java.util.List<UUID> serviceUuids = new ArrayList<UUID>();
+        int serviceCount = 0;
+        for (BluetoothGattService svc : services) {
+            if (++serviceCount > MAX_SERVICES) {
+                truncated = true;
+                break;
+            }
+            UUID svcUuid = svc.getUuid();
+            serviceUuids.add(svcUuid);
+            boolean proprietary = Protocol.SERVICE.equals(svcUuid);
+            boolean dis = Protocol.DIS_SERVICE.equals(svcUuid);
+            boolean batterySvc =
+                    Protocol.BATTERY_SERVICE.equals(svcUuid);
+            appendDump(dump, "Servicio "
+                    + Protocol.shortUuid(svcUuid) + "\n");
+            List<BluetoothGattCharacteristic> charsList =
+                    svc.getCharacteristics();
+            if (charsList == null) continue;
+            int inService = 0;
+            for (BluetoothGattCharacteristic c : charsList) {
+                if (++inService > MAX_CHARS_PER_SERVICE
+                        || ++charsSeen > MAX_CHARS_TOTAL) {
+                    truncated = true;
+                    break;
                 }
-                dump.append('\n');
-                boolean notify = (p & BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0;
-                boolean indicate = (p & BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0;
-                boolean read = (p & BluetoothGattCharacteristic.PROPERTY_READ) != 0;
-                boolean proprietary = svc.getUuid().equals(Protocol.SERVICE);
-                boolean battery = c.getUuid().equals(Protocol.BATTERY);
-                if ((notify || indicate) && hasCccd && (proprietary || battery)) {
-                    toSubscribe.add(c);
-                } else if (read && svc.getUuid().equals(Protocol.DIS_SERVICE)) {
-                    toRead.add(c);
-                } else if (read && battery) {
-                    toRead.add(c);
+                UUID uuid = c.getUuid();
+                if (proprietary) {
+                    Integer n = proprietaryCounts.get(uuid);
+                    proprietaryCounts.put(uuid,
+                            n == null ? 1 : n + 1);
+                }
+                int p = c.getProperties();
+                StringBuilder line = new StringBuilder();
+                line.append("  ").append(Protocol.shortUuid(uuid));
+                String kn = Protocol.knownName(uuid);
+                if (kn.length() > 0) {
+                    line.append(" (").append(kn).append(')');
+                }
+                line.append(" props=").append(propsText(p));
+                List<BluetoothGattDescriptor> descs =
+                        c.getDescriptors();
+                if (descs != null) {
+                    int shown = 0;
+                    for (BluetoothGattDescriptor d : descs) {
+                        if (++shown > MAX_DESCRIPTORS_SHOWN) break;
+                        line.append(" desc=")
+                                .append(Protocol.shortUuid(
+                                        d.getUuid()));
+                    }
+                }
+                line.append('\n');
+                appendDump(dump, line.toString());
+                boolean inExpectedService = proprietary
+                        || (batterySvc
+                                && Protocol.BATTERY.equals(uuid))
+                        || (dis && isDisChar(uuid));
+                if (!inExpectedService) continue;
+                if (!seenUuids.add(uuid)) {
+                    // Duplicado: manda la primera; la segunda ni
+                    // se guarda ni se suscribe ni se lee.
+                    duplicates++;
+                    continue;
+                }
+                chars.put(uuid, c);
+                boolean notify = (p
+                        & BluetoothGattCharacteristic
+                                .PROPERTY_NOTIFY) != 0;
+                boolean indicate = (p
+                        & BluetoothGattCharacteristic
+                                .PROPERTY_INDICATE) != 0;
+                boolean read = (p
+                        & BluetoothGattCharacteristic
+                                .PROPERTY_READ) != 0;
+                boolean hasCccd = c.getDescriptor(Protocol.CCCD)
+                        != null;
+                if ((notify || indicate) && hasCccd
+                        && (proprietary
+                                || Protocol.BATTERY.equals(uuid))) {
+                    if (kn.length() > 0) toSubscribe.add(c);
+                    else toSubscribeExtra.add(c);
+                } else if (read && (dis
+                        || Protocol.BATTERY.equals(uuid))) {
+                    if (toRead.size() < MAX_READS) toRead.add(c);
                 }
             }
+            if (truncated && charsSeen > MAX_CHARS_TOTAL) break;
+        }
+        while (toSubscribe.size() < MAX_SUBSCRIBE
+                && !toSubscribeExtra.isEmpty()) {
+            toSubscribe.add(toSubscribeExtra.remove(0));
+        }
+        if (toSubscribe.size() > MAX_SUBSCRIBE) {
+            toSubscribe = new ArrayList<BluetoothGattCharacteristic>(
+                    toSubscribe.subList(0, MAX_SUBSCRIBE));
+            truncated = true;
+        }
+        if (truncated) {
+            appendDump(dump, "… (descubrimiento acotado)\n");
         }
         final String dumpText = dump.toString();
-        java.util.List<UUID> serviceUuids = new ArrayList<UUID>();
-        for (BluetoothGattService svc : g.getServices()) {
-            serviceUuids.add(svc.getUuid());
-        }
-        final boolean isStation = Protocol.hasStationService(serviceUuids);
+        final boolean isStation =
+                Protocol.hasStationService(serviceUuids)
+                        && Protocol.stationProfileOk(
+                                proprietaryCounts);
         final String addr = targetAddress;
         final String name = targetName;
         final int generation = sessionGeneration;
@@ -1043,11 +1181,11 @@ public class BleManager {
             }
         });
         if (!isStation) {
-            // v4.6: dispositivo no BAR218HG se desconecta ya, sin
-            // suscripciones ni consumir intento diario (la UI no
-            // arranca cola sin validacion).
-            log("El dispositivo no expone el servicio BAR218HG; "
-                    + "desconectando sin guardar nada");
+            // v4.6/M1: sin perfil BAR218HG completo se
+            // desconecta ya, sin suscripciones ni guardar
+            // identidad ni consumir intento diario.
+            log("El dispositivo no expone el perfil BAR218HG "
+                    + "completo; desconectando sin guardar nada");
             wantConnected = false;
             connected = false;
             closeGatt();
@@ -1059,12 +1197,16 @@ public class BleManager {
         cancelConnectTimeout();
         reconnectAttempt = 0; // servicios BAR218HG validados (B3)
         hashScanRounds = 0;
-        log("Servicios descubiertos: " + g.getServices().size()
-                + ", suscripciones: " + toSubscribe.size() + ", lecturas: " + toRead.size());
+        log("Servicios descubiertos: " + services.size()
+                + ", suscripciones: " + toSubscribe.size()
+                + ", lecturas: " + toRead.size()
+                + (duplicates > 0
+                        ? ", duplicados ignorados: " + duplicates
+                        : ""));
 
-        // 1) Lecturas DIS/bateria. 2) Suscripciones (incluye CH8-11, command,
-        //    settings y caracteristicas desconocidas del servicio propietario,
-        //    para diagnostico). Todo por la cola serializada.
+        // 1) Lecturas DIS/bateria. 2) Suscripciones (incluye
+        // CH8-11, command, settings y desconocidas del servicio
+        // propietario, acotadas). Todo por la cola serializada.
         for (BluetoothGattCharacteristic c : toRead) {
             enqueueRead(c, "leer " + Protocol.shortUuid(c.getUuid()));
         }
@@ -1074,6 +1216,48 @@ public class BleManager {
         status("Conectado a " + (targetName != null ? targetName
                 : Protocol.maskedAddress(targetAddress))
                 + " - recibiendo datos");
+    }
+
+    private static void appendDump(StringBuilder dump, String text) {
+        if (dump.length() + text.length() <= MAX_DUMP_CHARS) {
+            dump.append(text);
+        }
+    }
+
+    private static boolean isDisChar(UUID uuid) {
+        return Protocol.MODEL.equals(uuid)
+                || Protocol.FIRMWARE.equals(uuid)
+                || Protocol.HARDWARE.equals(uuid)
+                || Protocol.MANUFACTURER.equals(uuid);
+    }
+
+    /** La caracteristica viene de su servicio esperado (M1):
+     *  un UUID propietario en otro servicio no entrega tramas. */
+    private static boolean fromExpectedService(
+            BluetoothGattCharacteristic c) {
+        if (c == null || c.getService() == null) return false;
+        UUID svc = c.getService().getUuid();
+        UUID uuid = c.getUuid();
+        if (Protocol.isProprietary(uuid)) {
+            return Protocol.SERVICE.equals(svc);
+        }
+        if (Protocol.BATTERY.equals(uuid)) {
+            return Protocol.BATTERY_SERVICE.equals(svc);
+        }
+        if (isDisChar(uuid)) {
+            return Protocol.DIS_SERVICE.equals(svc);
+        }
+        return false;
+    }
+
+    /** Callback de la op en vuelo: mismo UUID y mismo servicio. */
+    private static boolean sameChar(BluetoothGattCharacteristic a,
+                                    BluetoothGattCharacteristic b) {
+        return a != null && b != null
+                && a.getUuid().equals(b.getUuid())
+                && a.getService() != null && b.getService() != null
+                && a.getService().getUuid()
+                        .equals(b.getService().getUuid());
     }
 
     private String propsText(int p) {
@@ -1086,9 +1270,28 @@ public class BleManager {
         return sb.toString().trim() + " (" + p + ")";
     }
 
+    /** B3: sin permiso, setCharacteristicNotification lanza
+     *  SecurityException; antes eso tumbaba el callback. */
+    private boolean setNotification(BluetoothGattCharacteristic c,
+                                    boolean on) {
+        if (gatt == null || c == null) return false;
+        try {
+            return gatt.setCharacteristicNotification(c, on);
+        } catch (SecurityException e) {
+            log("Sin permiso Bluetooth para notificaciones de "
+                    + Protocol.shortUuid(c.getUuid()));
+            return false;
+        } catch (Exception e) {
+            log("Fallo al ajustar notificaciones de "
+                    + Protocol.shortUuid(c.getUuid()) + ": "
+                    + e.getMessage());
+            return false;
+        }
+    }
+
     private void subscribe(BluetoothGattCharacteristic c) {
         if (gatt == null) return;
-        boolean ok = gatt.setCharacteristicNotification(c, true);
+        boolean ok = setNotification(c, true);
         trace("notificacion local ON " + Protocol.shortUuid(c.getUuid())
                 + " props=" + c.getProperties() + " ok=" + ok);
         BluetoothGattDescriptor cccd = c.getDescriptor(Protocol.CCCD);
@@ -1191,7 +1394,7 @@ public class BleManager {
      *  Devuelve false si no hay CCCD y hay que esperar sin mas. */
     private boolean enqueueSettingsSubscribe(BluetoothGattCharacteristic c) {
         if (gatt == null) return false;
-        gatt.setCharacteristicNotification(c, true);
+        if (!setNotification(c, true)) return false;
         BluetoothGattDescriptor cccd = c.getDescriptor(Protocol.CCCD);
         if (cccd == null) {
             log("Sincronizar hora: settings sin descriptor CCCD 2902");
@@ -1512,7 +1715,7 @@ public class BleManager {
             String uuid = ch.getUuid().toString();
             if (!uuid.endsWith("-c6a4-11e2-b7a9-0002a5d5c51b")) continue;
             boolean on = ch.getUuid().equals(Protocol.COMMAND);
-            boolean ok = gatt.setCharacteristicNotification(ch, on);
+            boolean ok = setNotification(ch, on);
             trace("modo historico: notificacion local "
                     + (on ? "ON " : "OFF ")
                     + Protocol.shortUuid(ch.getUuid())
@@ -1617,7 +1820,7 @@ public class BleManager {
                     || u.equals(Protocol.SETTINGS)
                     || u.equals(Protocol.COMMAND)
                     || u.equals(Protocol.BATTERY);
-            boolean ok = gatt.setCharacteristicNotification(ch, on);
+            boolean ok = setNotification(ch, on);
             trace("restaurar en vivo: notificacion local "
                     + (on ? "ON " : "OFF ")
                     + Protocol.shortUuid(u) + " ok=" + ok);
@@ -1755,14 +1958,15 @@ public class BleManager {
             }
             Op op = currentOp;
             boolean matches = op != null && op.kind == Op.READ
-                    && op.chr != null && op.chr.getUuid().equals(c.getUuid());
+                    && sameChar(op.chr, c);
             boolean wasSyncRead = matches && op.syncRead;
             boolean wasSyncVerify = matches && op.syncVerify;
             trace("callback lectura " + Protocol.shortUuid(c.getUuid())
                     + " status=" + statusCode + " bytes="
                     + (value == null ? 0 : value.length)
                     + " coincide=" + matches);
-            if (statusCode == BluetoothGatt.GATT_SUCCESS && value != null) {
+            if (statusCode == BluetoothGatt.GATT_SUCCESS && value != null
+                    && fromExpectedService(c)) {
                 deliver(c.getUuid(), value);
             } else {
                 log("Lectura fallida " + Protocol.shortUuid(c.getUuid()) + " status " + statusCode);
@@ -1788,7 +1992,9 @@ public class BleManager {
                 trace("trama de sesion anterior ignorada");
                 return;
             }
-            if (value != null) deliver(c.getUuid(), value);
+            if (value != null && fromExpectedService(c)) {
+                deliver(c.getUuid(), value);
+            }
         }
 
         @Override
@@ -1809,7 +2015,7 @@ public class BleManager {
             }
             Op op = currentOp;
             boolean matches = op != null && op.kind == Op.WRITE
-                    && op.chr != null && op.chr.getUuid().equals(c.getUuid());
+                    && sameChar(op.chr, c);
             final String label = matches ? op.label : "escritura ajena";
             boolean wasSyncWrite = matches && op.syncWrite;
             boolean wasHistoryWrite = matches && op.historyWrite;
@@ -1863,8 +2069,8 @@ public class BleManager {
             Op op = currentOp;
             boolean matches = op != null && op.kind == Op.DESCRIPTOR
                     && op.desc != null
-                    && op.desc.getCharacteristic().getUuid()
-                            .equals(d.getCharacteristic().getUuid())
+                    && sameChar(op.desc.getCharacteristic(),
+                            d.getCharacteristic())
                     && op.desc.getUuid().equals(d.getUuid());
             boolean wasSyncSubscribe = matches && op.syncSubscribe;
             boolean wasHistoryPrepare = matches && op.historyPrepare
@@ -1889,6 +2095,11 @@ public class BleManager {
     };
 
     private synchronized void deliver(final UUID uuid, final byte[] value) {
+        if (value == null || value.length > MAX_FRAME_BYTES) {
+            trace("trama descartada por tamano: "
+                    + (value == null ? -1 : value.length));
+            return;
+        }
         final int generation = sessionGeneration;
         final byte[] copy = value.clone();
         if (uuid.equals(Protocol.COMMAND) || uuid.equals(Protocol.LOGGER)) {
@@ -1933,7 +2144,12 @@ public class BleManager {
     public static String asString(byte[] b) {
         if (b == null) return null;
         try {
-            return new String(b, Charset.forName("UTF-8")).trim();
+            // Modelo/firmware/fabricante: texto corto y sin
+            // controles; un dispositivo ajeno no infla la UI.
+            String text = new String(b, 0,
+                    Math.min(b.length, 128),
+                    Charset.forName("UTF-8"));
+            return cleanName(text);
         } catch (Exception e) {
             return Protocol.hex(b);
         }
