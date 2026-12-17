@@ -103,6 +103,10 @@ public class ForecastModel {
     public static final int SOURCE_APP = 0;
     public static final int SOURCE_STATION = 1;
     public static final int SOURCE_STATION_EQUIV = 2;
+    // v4.10: sin prevision (datos insuficientes/viejos). Antes
+    // el defecto era SOURCE_APP y una salida UNKNOWN parecia
+    // prevision propia a quien mirara solo source.
+    public static final int SOURCE_NONE = 3;
     // Señal húmeda inferida por humedad/rocío (v4.8)
     public static final int WET_NONE = 0;
     public static final int WET_RAIN = 1;
@@ -123,7 +127,7 @@ public class ForecastModel {
         public String confidenceLabel = "baja";
         public final List<String> reasons = new ArrayList<String>();
         public double dew = Double.NaN, spread = Double.NaN;
-        public int source = SOURCE_APP;
+        public int source = SOURCE_NONE;
         public int wetSignal = WET_NONE;
         /** Probabilidades 12 h del modelo; NaN sin previsión. */
         public double pRain = Double.NaN, pWorsen = Double.NaN;
@@ -660,6 +664,7 @@ public class ForecastModel {
                 break;
         }
         o.regime = best;
+        o.source = SOURCE_APP;
 
         double conf = 52 + margin * 9 + score[best] * 2.5
                 + (clamp(in.quality, 0, 1) - 0.6) * 18;
@@ -1109,11 +1114,19 @@ public class ForecastModel {
         // v4.7 (L2): el extremo «ahora» solo usa muestras <= t;
         // antes idxNearest admitia hasta t+60: fuga de futuro en
         // las tendencias (entrenar/predecir con datos de despues).
-        int nowI = idxAtOrBeforeValue(d, v, t, 60);
+        // v4.10: el extremo reciente puede ser la ultima hora
+        // archivada (p. ej. hace 73 min al reconectar sin trama
+        // fresca): la tendencia se ancla a esa muestra, no a
+        // «ahora», o dp3/dp6 salian NaN y la prevision propia
+        // degradaba a la equivalente de la estacion teniendo
+        // historico de sobra. Edad maxima como el valor: 120.
+        int nowI = idxAtOrBeforeValue(d, v, t, 120);
         // v4.8: spans cortos (1/3 h) con tolerancia estrecha,
         // si no «1 h» podría ser 0-2 h de verdad.
         long tol = spanMin <= 180 ? 30 : 60;
-        int thenI = idxNearest(d, v, t - spanMin, tol + 15);
+        int thenI = nowI < 0 ? -1
+                : idxNearest(d, v, d.tMin[nowI] - spanMin,
+                        tol + 15);
         if (nowI < 0 || thenI < 0) return Double.NaN;
         long realSpan = d.tMin[nowI] - d.tMin[thenI];
         if (Math.abs(realSpan - spanMin) > tol) return Double.NaN;

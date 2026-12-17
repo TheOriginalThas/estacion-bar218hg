@@ -63,15 +63,41 @@ public class ForecastStabilizer {
         return (int) Math.round(target);
     }
 
+    // v4.10: ante una salida transitoria UNKNOWN/estacion
+    // (conexion o descarga en curso) se mantiene la ultima
+    // prevision valida de la app si es reciente; sin parpadeo
+    // a «datos insuficientes». Solo se muestra la de la
+    // estacion si nunca hubo prevision propia o ya es vieja.
+    private ForecastModel.Output holdOrRaw(
+            ForecastModel.Output raw, long nowMs) {
+        candidateRegime = ForecastModel.UNKNOWN;
+        candidateCount = 0;
+        if (shownRegime != ForecastModel.UNKNOWN
+                && lastUpdateMs > 0 && nowMs >= lastUpdateMs
+                && nowMs - lastUpdateMs <= GAP_ACCEPT_MS) {
+            ForecastModel.Output held = new ForecastModel.Output();
+            held.regime = shownRegime;
+            held.phrase = shownPhrase;
+            held.subphrase = shownSub;
+            held.icon = shownIcon;
+            held.confidence = shownConfidence;
+            held.confidenceLabel = label(shownConfidence);
+            held.source = ForecastModel.SOURCE_APP;
+            if (raw != null) {
+                held.dew = raw.dew;
+                held.spread = raw.spread;
+                held.reasons.addAll(raw.reasons);
+            }
+            return held;
+        }
+        return raw;
+    }
+
     public ForecastModel.Output update(ForecastModel.Output raw,
                                        long nowMs) {
-        // La previsión de la estación (datos insuficientes) se
-        // muestra tal cual y no pisa la última de la app.
         if (raw == null || raw.regime == ForecastModel.UNKNOWN
                 || raw.source != ForecastModel.SOURCE_APP) {
-            candidateRegime = ForecastModel.UNKNOWN;
-            candidateCount = 0;
-            return raw;
+            return holdOrRaw(raw, nowMs);
         }
         if (shownRegime == ForecastModel.UNKNOWN
                 || lastUpdateMs == 0
@@ -149,9 +175,7 @@ public class ForecastStabilizer {
             ForecastModel.Output raw, long nowMs) {
         if (raw == null || raw.regime == ForecastModel.UNKNOWN
                 || raw.source != ForecastModel.SOURCE_APP) {
-            candidateRegime = ForecastModel.UNKNOWN;
-            candidateCount = 0;
-            return raw;
+            return holdOrRaw(raw, nowMs);
         }
         accept(raw, nowMs);
         lastUpdateMs = nowMs;

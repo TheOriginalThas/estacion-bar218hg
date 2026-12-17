@@ -6999,6 +6999,9 @@ public class MainActivity extends Activity implements BleManager.Listener {
             name.setTextColor(PALETTE[i]);
             // Nombre largo: envuelve dentro de su hueco y no empuja
             // el ✎ ni el aviso de batería fuera de la tarjeta.
+            // v4.10: el nombre nunca se parte en dos lineas
+            // («Exteri/or») al aparecer el aviso de edad.
+            name.setSingleLine(true);
             name.setLayoutParams(new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             head.addView(name);
@@ -7013,8 +7016,12 @@ public class MainActivity extends Activity implements BleManager.Listener {
                     || !state.sensorRecent(i,
                             System.currentTimeMillis());
             if (stale && s.hasData()) {
-                TextView age = text("Sin datos recientes · "
-                        + ageText(s.updatedAt), 13, true);
+                // Corto a proposito: con el texto largo el
+                // nombre del sensor se partia en dos lineas.
+                // El detalle va en la linea de valores.
+                TextView age = text("· " + ageText(s.updatedAt),
+                        13, true);
+                age.setSingleLine(true);
                 age.setTextColor(Color.rgb(255, 183, 77));
                 head.addView(age);
             }
