@@ -60,8 +60,8 @@ public class TestArchive {
         check(s2.n == 6 && s2.tMin[0] == t0 - 120 && s2.a[5] == 190,
                 "relectura de disco correcta");
 
-        // Cambio de hora otono Europa/Madrid 2026-10-25: 03:00 -> 02:00
-        ZoneId mad = ZoneId.of("Europe/Madrid");
+        // Cambio de hora otono Europa/Paris 2026-10-25: 03:00 -> 02:00
+        ZoneId mad = ZoneId.of("Europe/Paris");
         long dl = ZonedDateTime.of(2026, 10, 25, 12, 37, 0, 0, mad)
                 .toInstant().toEpochMilli();
         long[] mins = Archive.historyEpochMinutes(dl, mad, 168);
@@ -184,7 +184,7 @@ public class TestArchive {
 
         // ---- v2.1: trama SETTINGS preservando configuracion ----
         java.util.Calendar cal = java.util.Calendar.getInstance(
-                java.util.TimeZone.getTimeZone("Europe/Madrid"));
+                java.util.TimeZone.getTimeZone("Europe/Paris"));
         cal.set(2026, 11, 13, 12, 34, 56);
         byte[] leida = new byte[20];
         for (int i = 0; i < 20; i++) leida[i] = (byte) (0xA0 + i);
@@ -1510,13 +1510,108 @@ public class TestArchive {
             });
             merger.start();
             Thread.sleep(300);
-            check(!mergeDone[0],
-                    "v4.7 cerrojo global: fusionar no entrelaza exportar");
+            check(mergeDone[0],
+                    "M4 exportar no bloquea fusionar (foto coherente)");
             release.countDown();
             exporter.join(10000);
             merger.join(10000);
             check(mergeDone[0],
-                    "v4.7 cerrojo global: fusionar entra despues");
+                    "M4 fusionar completo tras exportar");
+        }
+
+        // ---- Auditoria seguridad v4.8 (M4/B7) ----
+        {
+            // Nombre de manifiesto de 64 KB: ni al dialogo ni a
+            // preferencias; queda acotado a 60 al exportar/leer.
+            File dirS48 = new File(args[0] + "-s48");
+            dirS48.mkdirs();
+            for (File f : dirS48.listFiles()) deleteTree(f);
+            Archive ars48 = new Archive(dirS48);
+            ars48.merge(0, new long[]{t0}, new int[]{200},
+                    new int[]{50}, true, false);
+            StringBuilder longName = new StringBuilder();
+            for (int i = 0; i < 65536; i++) longName.append('x');
+            java.util.Map<String, String> names48 =
+                    new java.util.HashMap<String, String>();
+            names48.put(ars48.currentStation(), longName.toString());
+            java.io.ByteArrayOutputStream out48 =
+                    new java.io.ByteArrayOutputStream();
+            ars48.exportBackup(out48, names48);
+            Archive.Backup bk48 = ars48.readBackup(
+                    new java.io.ByteArrayInputStream(
+                            out48.toByteArray()));
+            String storedName = bk48.names.get(ars48.currentStation());
+            check(storedName == null || storedName.length() <= 60,
+                    "B7 nombre manifiesto 64KB acotado a 60");
+            check(bk48.summary().length() < 1000,
+                    "B7 resumen copia sin nombre gigante: "
+                            + bk48.summary().length());
+            // prepareCsv con 33 estaciones: rechazado (antes sin
+            // topes, a diferencia de la copia).
+            File dirT48 = new File(args[0] + "-t48");
+            dirT48.mkdirs();
+            for (File f : dirT48.listFiles()) deleteTree(f);
+            Archive art48 = new Archive(dirT48);
+            for (int st = 0; st < 33; st++) {
+                art48.setCurrentStation(String.format("est_%02d", st));
+                art48.merge(0, new long[]{t0}, new int[]{200},
+                        new int[]{50}, true, false);
+            }
+            boolean csvRejected = false;
+            try { art48.prepareCsv(null); }
+            catch (Exception e) { csvRejected = true; }
+            check(csvRejected,
+                    "M4 prepareCsv 33 estaciones rechazado");
+            // Fusionar copia que dejaria 33 estaciones: rechazo
+            // previo sin escribir nada; reimportar lo mismo si.
+            Archive.Backup extra = new Archive.Backup();
+            java.util.Map<Integer, Archive.Series> extraSeries =
+                    new java.util.HashMap<Integer, Archive.Series>();
+            extraSeries.put(0, seriesOf(t0, 210));
+            extra.data.put("est_extra", extraSeries);
+            extra.totalSamples = 1;
+            Archive.BackupMergeResult overLimit =
+                    art48.importBackupMergeWithReport(extra);
+            check(overLimit.seriesFailed > 0
+                    && art48.load("est_extra", 0).n == 0,
+                    "M4 fusionar sobre limite rechazado sin escribir");
+            Archive.Backup same = new Archive.Backup();
+            java.util.Map<Integer, Archive.Series> sameSeries =
+                    new java.util.HashMap<Integer, Archive.Series>();
+            sameSeries.put(0, seriesOf(t0, 200));
+            same.data.put("est_00", sameSeries);
+            same.totalSamples = 1;
+            Archive.BackupMergeResult reimport =
+                    art48.importBackupMergeWithReport(same);
+            check(reimport.seriesFailed == 0,
+                    "M4 reimportar lo mismo no suma ni se rechaza");
+            // Valores imposibles entrantes rechazados.
+            Archive.MergeResult impossible = ars48.mergeSeriesWithReport(
+                    ars48.currentStation(), 0, seriesOf(t0 + 60, 99999),
+                    false);
+            check(!impossible.written && impossible.error != null
+                    && ars48.load(0).n == 1,
+                    "M4 fusion valor imposible rechazado");
+            // Muchos duplicados entrantes: una sola muestra, sin
+            // copiar la serie por duplicado.
+            int dupN = 20000;
+            Archive.Series dups = new Archive.Series();
+            dups.tMin = new long[dupN];
+            dups.a = new int[dupN];
+            dups.b = new int[dupN];
+            dups.hist = new boolean[dupN];
+            for (int i = 0; i < dupN; i++) {
+                dups.tMin[i] = t0 + 120;
+                dups.a[i] = 210;
+                dups.b[i] = 50;
+                dups.hist[i] = true;
+            }
+            dups.n = dupN;
+            Archive.MergeResult dupResult =
+                    ars48.mergeSeriesWithReport(ars48.currentStation(),
+                            0, dups, false);
+            check(dupResult.written && ars48.load(0).n == 2,
+                    "M4 20000 duplicados fusionan a una muestra");
         }
 
         System.out.println("TODOS LOS TESTS OK");

@@ -27,7 +27,7 @@ public class TestDailyHistoryPolicy {
     }
 
     public static void main(String[] args) {
-        TimeZone mad = TimeZone.getTimeZone("Europe/Madrid");
+        TimeZone mad = TimeZone.getTimeZone("Europe/Paris");
         String today = "2026-12-15";
         String yesterday = "2026-12-14";
 
@@ -138,7 +138,7 @@ public class TestDailyHistoryPolicy {
                                 .MANUAL_WAIT_FOR_CONNECTION,
                 "boton buscando ya: espera a esa busqueda");
 
-        // Dia natural local, medianoche y DST Europe/Madrid.
+        // Dia natural local, medianoche y DST Europe/Paris.
         check("2026-12-14".equals(DailyHistoryPolicy.localDate(
                         at(mad, 2026, 12, 14, 23, 59), mad)),
                 "23:59 sigue siendo el mismo dia local");

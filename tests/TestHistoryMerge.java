@@ -102,7 +102,7 @@ public class TestHistoryMerge {
         // Sin pausa de 8 días: aunque la hora de la estación difiera
         // más de 2 horas (cambio de pilas), el histórico se importa
         // igual y rellena huecos; solo choca donde ya hay otro valor.
-        TimeZone mad = TimeZone.getTimeZone("Europe/Madrid");
+        TimeZone mad = TimeZone.getTimeZone("Europe/Paris");
         Calendar cal = Calendar.getInstance(mad);
         cal.clear();
         cal.set(2026, Calendar.DECEMBER, 13, 16, 54, 0);

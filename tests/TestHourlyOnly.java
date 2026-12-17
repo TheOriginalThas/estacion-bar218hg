@@ -43,7 +43,7 @@ public class TestHourlyOnly {
 
         // Descarga histórica de 7 días: como máximo una muestra por
         // hora y serie (168 posiciones horarias).
-        ZoneId mad = ZoneId.of("Europe/Madrid");
+        ZoneId mad = ZoneId.of("Europe/Paris");
         long dl = ZonedDateTime.of(2026, 12, 13, 17, 5, 0, 0, mad)
                 .toInstant().toEpochMilli();
         long[] t = Archive.historyEpochMinutes(dl, mad, 168);

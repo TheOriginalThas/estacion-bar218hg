@@ -79,7 +79,7 @@ public class TestHistoryDownload {
     }
 
     public static void main(String[] args) throws Exception {
-        ZoneId mad = ZoneId.of("Europe/Madrid");
+        ZoneId mad = ZoneId.of("Europe/Paris");
         long downloadMs = ZonedDateTime.of(2026, 12, 14, 20, 57, 0, 0,
                 mad).toInstant().toEpochMilli();
         long[] allT = Archive.historyEpochMinutes(downloadMs, mad, 168);
@@ -202,10 +202,10 @@ public class TestHistoryDownload {
                         && HistoryGuard.historyPositionAllowed(at17, cutoff),
                 "corte del 13/12 no bloquea el 14/12 06-17");
 
-        // Dormitorio sin datos hasta la reparacion: centinelas
+        // Dormitorio sin datos al principio: centinelas
         // recibidos cuentan como recibidos, no como validos, y la
         // descarga puede estar completa aunque no haya temperatura.
-        History.Assembler buh = new History.Assembler(
+        History.Assembler dor = new History.Assembler(
                 Protocol.historyDataTypeTh(3), false);
         for (int j = 0; j < 34; j++) {
             int start = ((100 - 5 * j) % 168 + 168) % 168;
@@ -218,10 +218,10 @@ public class TestHistoryDownload {
                     f[4 + k * 3] = 127;
                 }
             }
-            buh.onFrame(f);
+            dor.onFrame(f);
         }
-        check(buh.thComplete() && buh.receivedThCount() == 168
-                        && buh.countThHours() == 5,
+        check(dor.thComplete() && dor.receivedThCount() == 168
+                        && dor.countThHours() == 5,
                 "Dormitorio reparada: completa con centinelas antiguos");
 
         // Textos: incompleta nunca se disfraza de completa.
@@ -256,8 +256,7 @@ public class TestHistoryDownload {
                 && !HistoryDownloadLogic.queueComplete(false, false, false, false),
                 "v4.3: cola completa solo sin fallos ni sin guardar");
 
-        // v4.5 REGRESION + SIMULACION COMPLETA (diagnostico real
-        // 16/12/2026 14:37): Interior T/H llego entero (34/34,
+        // v4.5 REGRESION + SIMULACION COMPLETA (diagnóstico sintético): Interior T/H llego entero (34/34,
         // seq=70, start_hour descendentes) pero pedir presion y
         // despues Exterior y Dormitorio devolvia «ya hay una
         // peticion en curso». Se simula la cola entera de principio
@@ -394,6 +393,72 @@ public class TestHistoryDownload {
                     && d47.duplicateConflicts == 1,
                     "v4.7 A5 CSV no parseable/conflicto contado, no borrable");
             csv47.delete();
+        }
+
+        // ---- Auditoria seguridad v4.8 (M1/M3/B4) ----
+        {
+            java.util.Map<java.util.UUID, Integer> profile =
+                    new java.util.HashMap<java.util.UUID, Integer>();
+            for (java.util.UUID u : Protocol.REQUIRED_CHARS) {
+                profile.put(u, 1);
+            }
+            check(Protocol.stationProfileOk(profile),
+                    "M1 perfil completo una vez: ok");
+            profile.put(Protocol.COMMAND, 2);
+            check(!Protocol.stationProfileOk(profile),
+                    "M3 UUID esencial duplicado: perfil rechazado");
+            profile.put(Protocol.COMMAND, 1);
+            profile.remove(Protocol.SETTINGS);
+            check(!Protocol.stationProfileOk(profile)
+                    && !Protocol.stationProfileOk(null),
+                    "M1 perfil incompleto: rechazado");
+            check(Protocol.isProprietary(Protocol.COMMAND)
+                    && !Protocol.isProprietary(Protocol.BATTERY)
+                    && !Protocol.isProprietary(null),
+                    "M1 UUID propietario solo sufijo de la estacion");
+            check(Protocol.hex(new byte[10000]).length() < 300,
+                    "M2/M3 hex de trama enorme acotado");
+            // CSV legado: Infinity/rangos/columnas/fecha absurda
+            // cuentan problema y no entran como medida.
+            java.io.File csv48 = new java.io.File(
+                    System.getProperty("java.io.tmpdir"),
+                    "historico_canal0-v48.csv");
+            long now48 = System.currentTimeMillis();
+            java.nio.file.Files.write(csv48.toPath(),
+                    ("# canal=0 descargado=" + now48 + "\n"
+                            + "pos,temp,hum,presion\n"
+                            + "0,Infinity,50,1000.0\n"
+                            + "1,20.0,150,1000.0\n"
+                            + "2,20.0,50,99999\n"
+                            + "3,20.0,50,1000.0,extra\n"
+                            + "4,21.0,50,1001.0\n").getBytes("UTF-8"));
+            History.Data d48 = History.loadFile(csv48, 0);
+            check(d48 != null && d48.parseProblems >= 4
+                    && Float.isNaN(d48.temp[0])
+                    && Float.isNaN(d48.hum[1])
+                    && Float.isNaN(d48.pressure[2])
+                    && d48.temp[4] == 21.0f,
+                    "B4 CSV Infinity/rangos/columnas contados, "
+                            + "fila buena entra");
+            java.nio.file.Files.write(csv48.toPath(),
+                    ("# canal=0 descargado=99999999999999999\n"
+                            + "pos,temp,hum,presion\n"
+                            + "0,20.0,50,1000.0\n").getBytes("UTF-8"));
+            History.Data d48b = History.loadFile(csv48, 0);
+            check(d48b != null && d48b.parseProblems >= 1
+                    && d48b.downloadedAt == 0,
+                    "B4 CSV fecha absurda no se acepta");
+            // Fichero enorme: problema sin cargarlo entero.
+            java.io.FileOutputStream bigOut =
+                    new java.io.FileOutputStream(csv48);
+            byte[] chunk = new byte[65536];
+            java.util.Arrays.fill(chunk, (byte) '9');
+            for (int i = 0; i < 8; i++) bigOut.write(chunk);
+            bigOut.close();
+            History.Data d48c = History.loadFile(csv48, 0);
+            check(d48c != null && d48c.parseProblems >= 1,
+                    "B4 CSV enorme rechazado por tamano");
+            csv48.delete();
         }
 
         System.out.println("TestHistoryDownload OK");
