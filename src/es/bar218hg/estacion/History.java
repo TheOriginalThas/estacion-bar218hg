@@ -443,28 +443,60 @@ public class History {
      * linea corrupta se saltaba en silencio y la migracion borraba
      * el original perdiendo esa parte para siempre.
      */
+    // B4: el CSV v1 legitimo son 168 filas cortas. Todo lo
+    // demas (fichero enorme, lineas sin fin, valores imposibles
+    // o fecha absurda) cuenta como problema de parseo y el
+    // original se conserva sin borrar al migrar.
+    private static final long MAX_CSV_BYTES = 256L * 1024;
+    private static final int MAX_CSV_LINES = 1000;
+    private static final int MAX_CSV_LINE_CHARS = 256;
+
     public static Data loadFile(File f, int channel) {
         if (f == null || !f.exists()) return null;
         try {
-            BufferedReader r = new BufferedReader(
-                    new InputStreamReader(new FileInputStream(f), "UTF-8"));
             Data d = new Data();
             d.channel = channel;
             d.temp = Assembler.filled();
             d.hum = Assembler.filled();
             d.pressure = Assembler.filled();
+            if (f.length() > MAX_CSV_BYTES) {
+                d.parseProblems++;
+                return d;
+            }
             boolean[] seenPos = new boolean[HOURS];
-            String line;
+            BufferedReader r = new BufferedReader(
+                    new InputStreamReader(new FileInputStream(f), "UTF-8"));
             try {
-                while ((line = r.readLine()) != null) {
+                String line;
+                int lines = 0;
+                while ((line = readBoundedLine(r, d)) != null) {
+                    if (++lines > MAX_CSV_LINES) {
+                        d.parseProblems++;
+                        break;
+                    }
                     String t = line.trim();
                     if (t.length() == 0) continue;
                     if (t.startsWith("#")) {
                         for (String part : t.split(" ")) {
                             if (part.startsWith("descargado=")) {
                                 try {
-                                    d.downloadedAt = Long.parseLong(
+                                    long when = Long.parseLong(
                                             part.substring(11));
+                                    // Fecha plausible: ni 1970 ni
+                                    // un futuro que desborde al
+                                    // convertir a minutos epoch.
+                                    long now = System
+                                            .currentTimeMillis();
+                                    if (when < 946684800000L
+                                            || when > now
+                                                    + 7L * 86400000L) {
+                                        d.parseProblems++;
+                                    } else if (d.downloadedAt != 0
+                                            && d.downloadedAt != when) {
+                                        d.parseProblems++;
+                                    } else {
+                                        d.downloadedAt = when;
+                                    }
                                 } catch (Exception bad) {
                                     d.parseProblems++;
                                 }
@@ -475,7 +507,7 @@ public class History {
                     if (t.startsWith("pos")) continue;
                     d.rowsSeen++;
                     String[] c = t.split(",", -1);
-                    if (c.length < 4) { d.parseProblems++; continue; }
+                    if (c.length != 4) { d.parseProblems++; continue; }
                     int i;
                     try {
                         i = Integer.parseInt(c[0].trim());
@@ -487,9 +519,9 @@ public class History {
                         d.parseProblems++;
                         continue;
                     }
-                    float tv = parseStrict(c[1], d);
-                    float hv = parseStrict(c[2], d);
-                    float pv = parseStrict(c[3], d);
+                    float tv = parseStrict(c[1], d, -60, 70);
+                    float hv = parseStrict(c[2], d, 0, 100);
+                    float pv = parseStrict(c[3], d, 300, 1200);
                     if (seenPos[i]) {
                         if (!sameFloat(d.temp[i], tv)
                                 || !sameFloat(d.hum[i], hv)
@@ -513,14 +545,43 @@ public class History {
         }
     }
 
+    /** Linea con tope: el resto de una linea gigante se
+     *  descarta contando problema, sin cargarla en memoria. */
+    private static String readBoundedLine(BufferedReader r, Data d)
+            throws java.io.IOException {
+        StringBuilder sb = new StringBuilder();
+        boolean any = false;
+        boolean over = false;
+        int ch;
+        while ((ch = r.read()) != -1) {
+            any = true;
+            if (ch == '\n') break;
+            if (ch == '\r') continue;
+            if (sb.length() < MAX_CSV_LINE_CHARS) {
+                sb.append((char) ch);
+            } else if (!over) {
+                over = true;
+                d.parseProblems++;
+            }
+        }
+        return any ? sb.toString() : null;
+    }
+
     private static boolean sameFloat(float x, float y) {
         return (Float.isNaN(x) && Float.isNaN(y)) || x == y;
     }
 
-    private static float parseStrict(String s, Data d) {
+    private static float parseStrict(String s, Data d,
+                                     float min, float max) {
         if (s == null || s.trim().length() == 0) return Float.NaN;
         try {
-            return Float.parseFloat(s.trim());
+            float v = Float.parseFloat(s.trim());
+            // B4: "Infinity"/"NaN"/1e30 no son medidas.
+            if (!Float.isFinite(v) || v < min || v > max) {
+                d.parseProblems++;
+                return Float.NaN;
+            }
+            return v;
         } catch (Exception e) {
             d.parseProblems++;
             return Float.NaN;

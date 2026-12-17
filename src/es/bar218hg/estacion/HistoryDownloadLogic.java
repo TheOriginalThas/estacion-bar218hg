@@ -4,7 +4,7 @@ package es.bar218hg.estacion;
  * Decisiones puras de completitud/reintento de la descarga de
  * historico (v3.11), sin Android para poder probarlas.
  *
- * El fallo de la captura del 14/12/2026: Interior, Exterior,
+ * Un fallo de captura sintético: Interior, Exterior,
  * Dormitorio y presion se cortaban a la vez y solo entraba el tramo
  * reciente (T/H desde ~17:00, presion desde antes, como corresponde
  * a una trama de 8 h frente a una de 5 h). Eso es una descarga

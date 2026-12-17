@@ -15,6 +15,57 @@ public class HistoryUi {
     /** Selección «Todos»: interior+presión y sensores registrados. */
     public static final int ALL = -1;
 
+    /**
+     * Añade a un diagnóstico en curso sin pasar de maxChars
+     * (M2): una ráfaga de tramas tardías/duplicadas de un
+     * dispositivo ajeno no hace crecer la memoria sin cota
+     * durante la descarga. Devuelve true si cupo entero; si
+     * no, deja una sola marca de recorte y descarta el resto.
+     */
+    public static boolean appendCapped(StringBuilder sb,
+                                       String text, int maxChars) {
+        if (sb == null || text == null) return false;
+        if (sb.length() >= maxChars) return false;
+        if (sb.length() + text.length() <= maxChars) {
+            sb.append(text);
+            return true;
+        }
+        int room = maxChars - sb.length();
+        String mark = "\n… (diagnóstico acotado a " + maxChars
+                + " caracteres)\n";
+        if (room > mark.length()) {
+            sb.append(text.substring(0, room - mark.length()));
+            sb.append(mark);
+        } else if (maxChars > mark.length()) {
+            sb.setLength(maxChars - mark.length());
+            sb.append(mark);
+        }
+        return false;
+    }
+
+    /** Sal de identidad válida: 16 bytes en hex (B5). Una sal
+     *  vacía/corta hace la huella de la MAC adivinable por
+     *  fuerza bruta sobre el espacio de direcciones. */
+    public static boolean validSalt(String salt) {
+        return isHex(salt, 32);
+    }
+
+    /** Huella SHA-256 válida: 64 hex (B5). */
+    public static boolean validHash(String hash) {
+        return isHex(hash, 64);
+    }
+
+    private static boolean isHex(String text, int length) {
+        if (text == null || text.length() != length) return false;
+        for (int i = 0; i < length; i++) {
+            char c = text.charAt(i);
+            if (!((c >= '0' && c <= '9')
+                    || (c >= 'a' && c <= 'f')
+                    || (c >= 'A' && c <= 'F'))) return false;
+        }
+        return true;
+    }
+
     /** Acota un texto de diagnostico (v4.7, M5). */
     public static String capText(String text, int maxChars) {
         if (text == null) return null;
@@ -313,7 +364,7 @@ public class HistoryUi {
     // ---------- Editor de puntos (v3.3) ----------
 
     /**
-     * Lee un número como se escribe en España: acepta coma o punto
+     * Lee un número como se escribe con coma decimal: acepta coma o punto
      * decimal y signo. Devuelve NaN si no es un número.
      */
     public static double parseDecimal(String text) {
@@ -629,11 +680,20 @@ public class HistoryUi {
     /** Valor escrito que no se puede guardar. */
     public static final int ALTITUDE_INVALID = Integer.MAX_VALUE;
 
+    /** Altitud guardada validada al cargar (B2): un valor de
+     *  preferencias corrupto fuera de -500..6000 se trata como
+     *  no configurada, nunca entra en la fórmula. */
+    public static int altitudeOrNone(int altitudeM) {
+        return altitudeM >= -500 && altitudeM <= 6000
+                ? altitudeM : ALTITUDE_NONE;
+    }
+
     /** Texto del botón de altitud en Ajustes, según el valor. */
     public static String altitudeButtonLabel(int altitudeM) {
-        return altitudeM == ALTITUDE_NONE
+        int valid = altitudeOrNone(altitudeM);
+        return valid == ALTITUDE_NONE
                 ? "Introducir altitud"
-                : "Altitud: " + altitudeM + " m";
+                : "Altitud: " + valid + " m";
     }
 
     /**
@@ -649,7 +709,7 @@ public class HistoryUi {
         }
         double v = parseDecimal(text);
         // v4.6: rango plausible de una casa, no de un avion.
-        if (Double.isNaN(v) || v < -500 || v > 6000) {
+        if (!Double.isFinite(v) || v < -500 || v > 6000) {
             return ALTITUDE_INVALID;
         }
         return (int) Math.round(v);
@@ -691,14 +751,22 @@ public class HistoryUi {
      */
     public static float seaLevelPressure(float p, int altitudeM,
                                          float tempC) {
-        if (Float.isNaN(p) || altitudeM == Integer.MIN_VALUE) {
+        // B2: ni Infinity ni una altitud imposible cargada de
+        // preferencias entran en la fórmula.
+        if (!Float.isFinite(p) || p < 300 || p > 1200
+                || altitudeOrNone(altitudeM) == ALTITUDE_NONE) {
             return Float.NaN;
         }
-        double t = Float.isNaN(tempC) ? 15.0 : tempC;
+        double t = Float.isFinite(tempC)
+                && tempC >= -80 && tempC <= 80 ? tempC : 15.0;
         double h = altitudeM;
         double factor = 1.0 - (0.0065 * h) / (t + 0.0065 * h + 273.15);
-        if (factor <= 0) return Float.NaN;
-        return (float) (p * Math.pow(factor, -5.257));
+        if (!(factor > 0) || !Double.isFinite(factor)) {
+            return Float.NaN;
+        }
+        double result = p * Math.pow(factor, -5.257);
+        return Double.isFinite(result) && result >= 700
+                && result <= 1200 ? (float) result : Float.NaN;
     }
 
     /**
@@ -772,7 +840,7 @@ public class HistoryUi {
     }
 
     // ---------- Estadísticas del visor (v3.9, ajuste v3.10) ----
-    // el usuario: «Mejor meter un enter después de los :» y «Que los
+    // el usuario: «salto tras los dos puntos» y «que los
     // datos ocupen una línea. Ojo que no se corten las palabras».
     // La v3.9 fiaba el ajuste al autoSize de Android (11-13 sp),
     // pero con alto WRAP_CONTENT el texto envuelve a otra línea
@@ -1042,7 +1110,7 @@ public class HistoryUi {
         return new StatsFit(text, floor, 4);
     }
 
-    /** «Punto 12 de 48 en la lista · 13/12/2026 16:00». */
+    /** «Punto 12 de 48 en la lista · 01/01/2026 16:00». */
     public static String editorPositionText(int position, int count,
                                             String when) {
         if (position < 1 || count <= 0) return "Sin puntos en la lista.";
