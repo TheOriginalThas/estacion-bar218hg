@@ -8,6 +8,27 @@ All notable changes to this project are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [4.11] - 2026-12-17
+
+### Corregido / Fixed
+
+- Ningún texto se corta ni se parte por la unidad: confianza,
+  motivos, desplegables, leyenda del gráfico y botones se
+  autoajustan o envuelven entre palabras con el texto entero. /
+  No text is clipped or split from its unit: confidence,
+  reasons, dropdowns, chart legend and buttons auto-fit or
+  wrap between words with the full text.
+- Al desconectar o reconectar quedan las tarjetas con el
+  último valor y su edad, sin guiones ni sensores que
+  desaparecen. / On disconnect or reconnect the cards keep
+  the last value with its age, with no dashes or vanishing
+  sensors.
+- Batería del sensor en texto claro («correcta»/«baja») en
+  vez del icono con interrogante, y edad sin contradicción
+  («Valores de ahora»). / Sensor battery in plain text
+  ("OK"/"low") instead of the question-mark icon, and
+  non-contradictory value age.
+
 ## [4.10] - 2026-12-17
 
 ### Corregido / Fixed
