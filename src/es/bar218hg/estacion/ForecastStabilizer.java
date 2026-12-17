@@ -136,6 +136,30 @@ public class ForecastStabilizer {
         return held;
     }
 
+    /**
+     * v4.9: recálculo forzado tras descargar el histórico. Lo
+     * nuevo no es ruido en vivo: son horas reales que faltaban
+     * (y aprendizaje nuevo), así que categoría y confianza se
+     * aceptan tal cual, sin esperar la histéresis. El suavizado
+     * del dato en vivo (LiveSmoother) no se toca. La previsión
+     * de la estación se sigue mostrando tal cual sin pisar la
+     * de la app.
+     */
+    public ForecastModel.Output forceUpdate(
+            ForecastModel.Output raw, long nowMs) {
+        if (raw == null || raw.regime == ForecastModel.UNKNOWN
+                || raw.source != ForecastModel.SOURCE_APP) {
+            candidateRegime = ForecastModel.UNKNOWN;
+            candidateCount = 0;
+            return raw;
+        }
+        accept(raw, nowMs);
+        lastUpdateMs = nowMs;
+        raw.confidence = shownConfidence;
+        raw.confidenceLabel = label(shownConfidence);
+        return raw;
+    }
+
     static String label(int conf) {
         return conf >= 72 ? "alta" : (conf >= 55 ? "media" : "baja");
     }

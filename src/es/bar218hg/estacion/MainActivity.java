@@ -99,6 +99,10 @@ public class MainActivity extends Activity implements BleManager.Listener {
     private String forecastStabilizerStation = null;
     private final ForecastStabilizer.LiveSmoother liveSmoother =
             new ForecastStabilizer.LiveSmoother();
+    // v4.9: al terminar de bajar el histórico (con datos
+    // guardados) la previsión se recalcula sin la histéresis
+    // de estabilidad; el dato en vivo sigue suavizado.
+    private boolean forecastForceAfterHistory = false;
     // v4.8: mensaje verde de estado con caducidad 30 min / al
     // reabrir la app. La sesión es del proceso: al reabrir con
     // proceso nuevo no hay mensaje que resucitar (no se guarda).
@@ -4459,6 +4463,13 @@ public class MainActivity extends Activity implements BleManager.Listener {
         refreshHistoryChips();
         refreshViewer();
         refreshEditor(false);
+        // v4.9: histórico recién bajado y guardado (completo o
+        // incompleto): previsión recalculada al momento, sin
+        // freeze; si no llegó/guardó nada, no se fuerza.
+        if (!queueNames.isEmpty() || !queueIncomplete.isEmpty()) {
+            forecastForceAfterHistory = true;
+            refreshLive();
+        }
         // Manual tambien satisface la descarga de esta conexion:
         // no debe venir despues la automatica duplicada.
         finishAutoSync();
@@ -4528,6 +4539,12 @@ public class MainActivity extends Activity implements BleManager.Listener {
                     + "forzarla: si estás desconectado, reconectará "
                     + "y descargará lo que siga en la estación.", true);
             onLog("Descarga de histórico interrumpida: " + why);
+            // v4.9: lo parcial guardado también actualiza la
+            // previsión sin freeze.
+            if (partialSaved && !queueIncomplete.isEmpty()) {
+                forecastForceAfterHistory = true;
+                refreshLive();
+            }
         }
         refreshHistoryChips();
     }
@@ -6796,8 +6813,11 @@ public class MainActivity extends Activity implements BleManager.Listener {
             getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                     .remove("prevision_estable").apply();
         }
-        ForecastModel.Output out =
-                forecastStabilizer.update(raw, nowMs);
+        boolean forceForecast = forecastForceAfterHistory;
+        forecastForceAfterHistory = false;
+        ForecastModel.Output out = forceForecast
+                ? forecastStabilizer.forceUpdate(raw, nowMs)
+                : forecastStabilizer.update(raw, nowMs);
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .putString("prevision_estable_" + station,
                         forecastStabilizer.encode()).apply();
