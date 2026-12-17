@@ -8,6 +8,29 @@ All notable changes to this project are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [4.10] - 2026-12-17
+
+### Corregido / Fixed
+
+- Al reconectar sin trama fresca, con la última hora archivada
+  de hace más de 60 minutos, la tendencia de presión salía
+  vacía y la previsión propia degradaba a la equivalente de
+  la estación teniendo histórico. Ahora la tendencia se ancla
+  a la última muestra (hasta 2 h, como el valor). / On
+  reconnecting without a fresh frame, with the last archived
+  hour over 60 minutes old, the pressure trend came out empty
+  and the app's own forecast degraded to the station
+  equivalent despite having history. The trend now anchors to
+  the last sample (up to 2 h, like the value).
+- La tarjeta ya no parpadea a «datos insuficientes» durante
+  la conexión o la descarga si ya había una previsión propia
+  reciente: se mantiene hasta tener la nueva. / The card no
+  longer flickers to "insufficient data" while connecting or
+  downloading when a recent forecast of its own was shown.
+- El nombre del sensor ya no se parte en dos líneas al
+  aparecer el aviso de edad del dato. / The sensor name no
+  longer wraps onto two lines when the data-age notice shows.
+
 ## [4.9] - 2026-12-17
 
 ### Cambiado / Changed

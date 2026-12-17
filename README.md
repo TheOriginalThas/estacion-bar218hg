@@ -1,6 +1,6 @@
 # Estación BAR218HG
 
-**Descargar la APK / Download the APK:** [estacion-bar218hg-v4.9.apk](https://github.com/TheOriginalThas/estacion-bar218hg/releases/download/v4.9/estacion-bar218hg-v4.9.apk)
+**Descargar la APK / Download the APK:** [estacion-bar218hg-v4.10.apk](https://github.com/TheOriginalThas/estacion-bar218hg/releases/download/v4.10/estacion-bar218hg-v4.10.apk)
 
 Aplicación Android independiente y de código abierto para consultar una
 estación meteorológica **Oregon Scientific BAR218HG** por Bluetooth LE,
@@ -83,7 +83,7 @@ bash build.sh
 ```
 
 Eso compila, firma y verifica la APK, y la deja en la raíz del proyecto
-como `Estacion BAR218HG v4.9.apk` (puedes cambiar el destino con la
+como `Estacion BAR218HG v4.10.apk` (puedes cambiar el destino con la
 variable `OUT`). No hay APK sin firmar. La clave de firma nunca debe
 subirse al repositorio (ver `.gitignore`).
 
@@ -183,7 +183,7 @@ bash build.sh
 ```
 
 That builds, signs and verifies the APK, leaving it in the project root
-as `Estacion BAR218HG v4.9.apk` (set `OUT` to change the destination).
+as `Estacion BAR218HG v4.10.apk` (set `OUT` to change the destination).
 There is no unsigned APK. The signing key must never be uploaded to the
 repository (see `.gitignore`).
 
