@@ -320,6 +320,7 @@ public class ChartView extends View {
             if (!cachedHasY) {
                 paint.setColor(Color.rgb(165, 182, 210));
                 paint.setTextSize(15 * density);
+                fitCanvasText("Sin datos en este rango", right - left - 16);
                 canvas.drawText("Sin datos en este rango", left + 8,
                         (top + bottom) / 2, paint);
                 drawXAxis(canvas, left, right, top, bottom, density);
@@ -355,6 +356,8 @@ public class ChartView extends View {
         if (!cachedHasY) {
             paint.setColor(Color.rgb(165, 182, 210));
             paint.setTextSize(15 * density);
+            fitCanvasText("Sin datos en este rango", right - left - 16);
+                fitCanvasText("Sin datos en este rango", right - left - 16);
             canvas.drawText("Sin datos en este rango", left + 8, (top + bottom) / 2, paint);
             drawXAxis(canvas, left, right, top, bottom, density);
             return;
@@ -370,8 +373,16 @@ public class ChartView extends View {
             canvas.drawLine(left, py, right, py, paint);
             paint.setColor(Color.rgb(165, 182, 210));
             String lab = fmt(y, yStep);
-            canvas.drawText(lab, left - paint.measureText(lab) - 4 * density,
+            float labW = paint.measureText(lab);
+            float labAvail = Math.max(1, left - 6 * density);
+            if (labW > labAvail) {
+                paint.setTextSize(11 * density * labAvail / labW);
+                labW = paint.measureText(lab);
+            }
+            canvas.drawText(lab, Math.max(2 * density,
+                    left - labW - 4 * density),
                     py + 4 * density, paint);
+            paint.setTextSize(11 * density);
         }
         drawXAxis(canvas, left, right, top, bottom, density);
 
@@ -383,9 +394,9 @@ public class ChartView extends View {
         }
 
         // Leyenda con el color de cada serie, en filas si no cabe.
-        // v3.8: nombre largo recortado con «…» a un ancho máximo y
-        // filas acotadas, para que nada se salga por la derecha ni
-        // la leyenda tape la gráfica al comparar muchos sensores.
+        // v4.11: nunca recortada con «…» ni oculta tras «+n más»:
+        // nombre entero, letra encogida si hace falta y las filas
+        // que necesite.
         float lx = left;
         float ly = 38 * density;
         int row = 1;
@@ -396,14 +407,6 @@ public class ChartView extends View {
             float itemW = 18 * density + paint.measureText(label)
                     + 14 * density;
             if (lx + itemW > right && lx > left) {
-                if (row >= MAX_LEGEND_ROWS) {
-                    String more = "+" + (series.size() - i) + " más";
-                    paint.setColor(Color.rgb(165, 182, 210));
-                    float mx = Math.min(lx,
-                            right - paint.measureText(more));
-                    canvas.drawText(more, Math.max(left, mx), ly, paint);
-                    break;
-                }
                 lx = left;
                 ly += 18 * density;
                 row++;
@@ -412,22 +415,21 @@ public class ChartView extends View {
             canvas.drawRect(lx, ly - 12 * density, lx + 14 * density, ly, paint);
             lx += 18 * density;
             paint.setColor(Color.rgb(238, 244, 255));
+            float labW = paint.measureText(label);
+            float labAvail = Math.max(1, right - lx);
+            if (labW > labAvail) {
+                paint.setTextSize(12 * density * labAvail / labW);
+                labW = paint.measureText(label);
+            }
             canvas.drawText(label, lx, ly, paint);
-            lx += paint.measureText(label) + 14 * density;
+            paint.setTextSize(12 * density);
+            lx += labW + 14 * density;
         }
     }
 
-    private static final int MAX_LEGEND_ROWS = 6;
-
-    /** Etiqueta de leyenda que cabe: recortada con «…» si es larga. */
+    /** Etiqueta de leyenda entera, nunca recortada. */
     private String legendLabel(String label, float availW, float density) {
-        paint.setTextSize(12 * density);
-        float maxW = Math.min(availW - 32 * density, 120 * density);
-        if (maxW <= 0 || paint.measureText(label) <= maxW) return label;
-        float ellipsisW = paint.measureText("…");
-        int count = paint.breakText(label, true,
-                Math.max(0, maxW - ellipsisW), null);
-        return label.substring(0, Math.max(0, count)) + "…";
+        return label == null ? "" : label;
     }
 
     private int legendRows(float availW, float density) {
@@ -445,7 +447,14 @@ public class ChartView extends View {
             }
             lx += itemW;
         }
-        return Math.min(rows, MAX_LEGEND_ROWS);
+        return rows;
+    }
+
+    private void fitCanvasText(String text, float availW) {
+        float tw = paint.measureText(text);
+        if (tw > availW && tw > 0) {
+            paint.setTextSize(paint.getTextSize() * availW / tw);
+        }
     }
 
     private void drawSeries(Canvas canvas, Series s,

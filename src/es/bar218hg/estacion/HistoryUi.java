@@ -597,10 +597,9 @@ public class HistoryUi {
     }
 
     /**
-     * Fila fija del desplegable de sensores a comparar:
-     * «Sensores: Interior, Exterior, Dormitorio ▾». Si hay muchos o
-     * nombres largos, se resume con «+N más» para que la fila quepa
-     * a lo ancho y el ▾ nunca quede cortado.
+     * Fila del desplegable de sensores a comparar, con todos los
+     * nombres enteros: el boton envuelve entre palabras si hace
+     * falta; nunca se resume ni se recorta un nombre.
      */
     public static String viewerSensorsDropdownLabel(
             List<String> selectedNames) {
@@ -608,29 +607,9 @@ public class HistoryUi {
             return "Sensores: ninguno ▾";
         }
         StringBuilder sb = new StringBuilder("Sensores: ");
-        int shown = 0;
         for (int i = 0; i < selectedNames.size(); i++) {
-            String name = selectedNames.get(i);
-            int rest = selectedNames.size() - i - 1;
-            String tail = rest > 0 ? ", +" + rest + " más ▾" : " ▾";
-            String piece = (shown > 0 ? ", " : "") + name;
-            // Presupuesto de caracteres para una fila en vertical.
-            if (sb.length() + piece.length() + tail.length() > 44
-                    && shown > 0) {
-                sb.append(", +").append(selectedNames.size() - shown)
-                        .append(" más ▾");
-                return sb.toString();
-            }
-            if (sb.length() + piece.length() + tail.length() > 44) {
-                int room = 44 - sb.length() - tail.length() - 1;
-                if (room < 4) room = 4;
-                String cut = name.length() > room
-                        ? name.substring(0, room) + "…" : name;
-                sb.append(cut).append(tail);
-                return sb.toString();
-            }
-            sb.append(piece);
-            shown++;
+            if (i > 0) sb.append(", ");
+            sb.append(selectedNames.get(i));
         }
         sb.append(" ▾");
         return sb.toString();
