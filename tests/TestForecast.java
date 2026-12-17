@@ -569,6 +569,43 @@ public class TestForecast {
                             now + 20 * 60000L);
             check(stOut.source == ForecastModel.SOURCE_STATION,
                     "v4.8 estable: estación se muestra tal cual");
+
+            // v4.9: tras bajar el histórico, recálculo forzado
+            // sin freeze (categoría y confianza al momento, a
+            // los 5 min), y después la estabilidad vuelve.
+            ForecastStabilizer stab4 = new ForecastStabilizer();
+            ForecastModel.Output f1 =
+                    ForecastModel.predict(base(), null);
+            stab4.update(f1, now);
+            ForecastModel.Output fJump =
+                    ForecastModel.predict(jump, null);
+            ForecastModel.Output fHeld =
+                    stab4.update(fJump, now + 5 * 60000L);
+            check(fHeld.regime == f1.regime,
+                    "v4.9 forzado: sin histórico no salta a 5 min");
+            ForecastModel.Output fForced = stab4.forceUpdate(
+                    ForecastModel.predict(jump, null),
+                    now + 5 * 60000L);
+            check(fForced.regime == fJump.regime
+                    && fForced.confidence == fJump.confidence,
+                    "v4.9 forzado: histórico recalcula al momento");
+            // Y lo forzado queda como lo mostrado (persistible)
+            ForecastStabilizer stab5 = ForecastStabilizer.decode(
+                    stab4.encode());
+            ForecastModel.Output back =
+                    ForecastModel.predict(base(), null);
+            ForecastModel.Output backShown =
+                    stab5.update(back, now + 10 * 60000L);
+            check(backShown.regime == fJump.regime,
+                    "v4.9 forzado: después vuelve la estabilidad");
+            // La de la estación no pisa tampoco al forzar
+            ForecastModel.Output stForced = stab4.forceUpdate(
+                    ForecastModel.predict(stIn, null),
+                    now + 12 * 60000L);
+            check(stForced.source == ForecastModel.SOURCE_STATION
+                    && stab4.encode().contains(
+                            String.valueOf(fJump.regime)),
+                    "v4.9 forzado: estación no pisa la de la app");
         }
 
         // ---- Auditoria seguridad v4.8 (B1/B2) ----
