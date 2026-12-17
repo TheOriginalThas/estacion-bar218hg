@@ -1,6 +1,6 @@
 # Estación BAR218HG
 
-**Descargar la APK / Download the APK:** [estacion-bar218hg-v4.7.apk](https://github.com/TheOriginalThas/estacion-bar218hg/releases/download/v4.7/estacion-bar218hg-v4.7.apk)
+**Descargar la APK / Download the APK:** [estacion-bar218hg-v4.8.apk](https://github.com/TheOriginalThas/estacion-bar218hg/releases/download/v4.8/estacion-bar218hg-v4.8.apk)
 
 Aplicación Android independiente y de código abierto para consultar una
 estación meteorológica **Oregon Scientific BAR218HG** por Bluetooth LE,
@@ -17,9 +17,13 @@ sin depender de la app oficial.
   mínimos/máximos y estado de batería de los sensores.
 - **Previsión local de 12 horas** a partir de la presión y el sensor
   exterior, con nivel de confianza y motivos justificados con las cifras.
-  Aprende de forma retrospectiva al descargar el histórico, sin fuga de
-  futuro y guardando solo un estado agregado mínimo. La lluvia no se mide,
-  así que las etiquetas de aprendizaje son aproximadas.
+  Combina reglas transparentes con un modelo logístico pequeño de pesos
+  preajustados que se adaptan al entorno, y distingue lluvia probable de
+  niebla por la humedad y el punto de rocío. Si los datos propios no dan
+  para previsión, muestra la de la estación diciéndolo. Aprende de forma
+  retrospectiva al descargar el histórico, sin fuga de futuro y guardando
+  solo un estado agregado mínimo. La lluvia no se mide, así que las
+  etiquetas de aprendizaje son aproximadas.
 - **Histórico de la estación:** descarga los 7 días guardados en la
   memoria de la estación (un valor por hora) a un archivo local permanente
   y compacto. Los huecos quedan como huecos: no se inventan datos.
@@ -79,7 +83,7 @@ bash build.sh
 ```
 
 Eso compila, firma y verifica la APK, y la deja en la raíz del proyecto
-como `Estacion BAR218HG v4.7.apk` (puedes cambiar el destino con la
+como `Estacion BAR218HG v4.8.apk` (puedes cambiar el destino con la
 variable `OUT`). No hay APK sin firmar. La clave de firma nunca debe
 subirse al repositorio (ver `.gitignore`).
 
@@ -116,10 +120,14 @@ official app.
 - **Live:** indoor temperature and humidity plus channels 1–11, with
   min/max values and sensor battery status.
 - **Local 12-hour forecast** from pressure and the outdoor sensor, with a
-  confidence level and reasons justified by the actual figures. It learns
-  retrospectively when the history is downloaded, with no future leakage
-  and only a minimal aggregate state kept. Rain is not measured, so the
-  learning labels are approximate.
+  confidence level and reasons justified by the actual figures. It
+  combines transparent rules with a small logistic model whose preset
+  weights adapt to the environment, and tells likely rain apart from fog
+  using humidity and dew point. When its own data is not enough, it shows
+  the station's forecast and says so. It learns retrospectively when the
+  history is downloaded, with no future leakage and only a minimal
+  aggregate state kept. Rain is not measured, so the learning labels are
+  approximate.
 - **Station history:** downloads the 7 days stored in the station's
   memory (one value per hour) into a permanent, compact local archive.
   Gaps stay gaps: no data is invented. The automatic download is attempted
@@ -175,7 +183,7 @@ bash build.sh
 ```
 
 That builds, signs and verifies the APK, leaving it in the project root
-as `Estacion BAR218HG v4.7.apk` (set `OUT` to change the destination).
+as `Estacion BAR218HG v4.8.apk` (set `OUT` to change the destination).
 There is no unsigned APK. The signing key must never be uploaded to the
 repository (see `.gitignore`).
 

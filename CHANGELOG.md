@@ -8,6 +8,73 @@ All notable changes to this project are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [4.8] - 2026-12-17
+
+### Añadido / Added
+
+- Previsión de la estación cuando los datos propios no dan para
+  la de la app: icono de la consola si el protocolo lo da y, si
+  no, el equivalente por presión, siempre diciendo de quién es,
+  en vez de «Datos insuficientes». / The station's forecast when
+  the app's own data is not enough: the console icon when the
+  protocol provides it, otherwise the pressure equivalent,
+  always saying whose it is, instead of "insufficient data".
+- Lluvia probable frente a niebla por humedad exterior y punto
+  de rocío (humedad absoluta, no solo HR bruta), como entrada de
+  la previsión y como etiqueta de aprendizaje. / Likely rain
+  versus fog from outdoor humidity and dew point (absolute
+  humidity, not raw RH alone), as a forecast input and a
+  learning label.
+- Modelo logístico pequeño de 12 h (lluvia, empeora, mejora,
+  helada) con pesos preajustados que se adaptan al entorno con
+  el aprendizaje local acotado, sin Internet. / Small 12-hour
+  logistic model (rain, worsening, improving, frost) with preset
+  weights that adapt to the environment through bounded local
+  learning, with no Internet.
+
+### Cambiado / Changed
+
+- El mensaje verde de estado caduca a los 30 min o al reabrir la
+  app, lo primero; uno nuevo lo sustituye. / The green status
+  message expires after 30 minutes or on reopening the app,
+  whichever comes first; a new one replaces it.
+- Previsión estable: dato en vivo suavizado, histéresis entre
+  categorías y confianza sin saltos a los 5-15 min, salvo cambio
+  grande sostenido. / Stable forecast: smoothed live data,
+  hysteresis between categories and no confidence jumps within
+  5-15 minutes, except for a large sustained change.
+
+### Corregido / Fixed
+
+- Auditoría de seguridad v4.8: perfil BLE completo sin UUID
+  duplicados antes de guardar identidad o descargar (el
+  protocolo no autentica: un clon completo seguiría siendo
+  indistinguible); servicios, características, cola GATT,
+  diagnóstico de descarga, caché, instantáneas y CSV legado
+  con cotas duras; fusionar una copia que superaría los
+  límites se rechaza antes de escribir; exportar ya no retiene
+  el cerrojo global durante la escritura; aprendizaje y
+  estabilizador de previsión por estación y saneados frente a
+  NaN/Infinity y marcas futuras; el dato caducado ya no se
+  reinyecta como fresco; altitud y preferencias validadas al
+  cargar; sal de identidad débil regenerada; diagnóstico
+  copiado marcado sensible y aviso de que la copia de
+  seguridad no va cifrada; nombres del manifiesto acotados.
+  / v4.8 security audit: complete BLE profile with no
+  duplicate UUIDs before storing identity or downloading (the
+  protocol does not authenticate: a full clone would still be
+  indistinguishable); hard bounds on services,
+  characteristics, the GATT queue, download diagnostics,
+  cache, snapshots and the legacy CSV; merging a backup that
+  would exceed the limits is rejected before writing;
+  exporting no longer holds the global lock while writing;
+  per-station forecast learning and stabilizer, sanitized
+  against NaN/Infinity and future watermarks; stale data is
+  no longer reinjected as fresh; altitude and preferences
+  validated on load; weak identity salt regenerated; copied
+  diagnostics marked sensitive and a note that the backup is
+  not encrypted; manifest names bounded.
+
 ## [4.7] - 2026-12-16
 
 ### Corregido / Fixed
