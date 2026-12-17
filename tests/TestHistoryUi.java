@@ -297,9 +297,9 @@ public class TestHistoryUi {
         check(HistoryUi.editorListPosition(52, 48, 10) == -1
                         && HistoryUi.editorListPosition(52, 48, -1) == -1,
                 "fuera de la ventana no hay posicion");
-        check(HistoryUi.editorPositionText(12, 48, "13/12/2026 16:00")
+        check(HistoryUi.editorPositionText(12, 48, "01/01/2026 16:00")
                         .equals("Punto 12 de 48 en la lista"
-                                + " · 13/12/2026 16:00"),
+                                + " · 01/01/2026 16:00"),
                 "texto de posicion con fecha");
         check(HistoryUi.editorPositionText(-1, 0, "")
                         .equals("Sin puntos en la lista."),
@@ -433,15 +433,15 @@ public class TestHistoryUi {
                         && !HistoryUi.pressureNeedsAltitudeNotice(
                                 HistoryUi.PRESSURE_SEA, false, true),
                 "presion: sin aviso si no se pide o se puede calcular");
-        float sea = HistoryUi.seaLevelPressure(951.6f, 640, Float.NaN);
-        check(sea > 1024f && sea < 1029f,
-                "presion: nivel del mar a 640 m suma unos 75 hPa");
+        float sea = HistoryUi.seaLevelPressure(999.0f, 120, Float.NaN);
+        check(sea > 1011f && sea < 1016f,
+                "presion: nivel del mar a 120 m suma unos 14 hPa");
         check(HistoryUi.seaLevelPressure(1013.2f, 0, 15f) == 1013.2f,
                 "presion: a 0 m nivel del mar es la de estacion");
         check(Float.isNaN(HistoryUi.seaLevelPressure(
-                        951.6f, Integer.MIN_VALUE, Float.NaN))
+                        999.0f, Integer.MIN_VALUE, Float.NaN))
                         && Float.isNaN(HistoryUi.seaLevelPressure(
-                                Float.NaN, 640, Float.NaN)),
+                                Float.NaN, 120, Float.NaN)),
                 "presion: sin altitud o hueco, NaN sin inventar");
         int[] vOrder = HistoryUi.viewerSensorOrder(has);
         check(vOrder.length == 3 && vOrder[0] == 0 && vOrder[1] == 1
@@ -452,7 +452,7 @@ public class TestHistoryUi {
                 "desplegable sensores v3.16: sin sensores, solo interior");
         int[] vis = HistoryUi.visibleDownloadChannels(has);
         check(vis.length == 3 && vis[0] == 0 && vis[1] == 1 && vis[2] == 2,
-                "selector descarga v3.16: interior, exterior y buhardilla");
+                "selector descarga v3.16: interior, exterior y dormitorio");
         int[] visNone = HistoryUi.visibleDownloadChannels(none);
         check(visNone.length == 1 && visNone[0] == 0,
                 "selector descarga v3.16: sin sensores, solo interior");
@@ -540,7 +540,7 @@ public class TestHistoryUi {
                         true, 2.7, 12.0, 6.8, "°C", 184)
                 + "\n" + HistoryUi.viewerStatsSensorText("Dormitorio",
                         true, 19.8, 21.4, 20.5, "°C", 5);
-        // Pantalla del usuario: ~360 dp menos raíz/página/tarjeta/
+        // Pantalla de referencia: ~360 dp menos raíz/página/tarjeta/
         // barra = ~232 dp útiles; densidad 2.
         HistoryUi.StatsFit fitPhone = HistoryUi.fitViewerStats(
                 block, 232f * 2f, 2f, 2f, measurer);
@@ -554,7 +554,7 @@ public class TestHistoryUi {
                 "ajuste: formato corto sin muestras sueltas");
         check(fitPhone.textPx / 2f >= 10.5f
                         && fitPhone.textPx / 2f <= 13f,
-                "ajuste: letra legible en el móvil del usuario");
+                "ajuste: letra legible en el móvil de referencia");
         // Pantalla ancha: formato completo a 13 sp.
         HistoryUi.StatsFit fitWide = HistoryUi.fitViewerStats(
                 block, 420f * 2f, 2f, 2f, measurer);
@@ -633,7 +633,7 @@ public class TestHistoryUi {
                 + "Dormitorio: mín 19,8 · máx 23,1 · media 20,7 °C"
                 + " · 15 muestras"),
                 "superpuesto: rango y una linea por serie, sin perder datos");
-        // Horizontal del usuario: 800 dp de ancho, panel hasta 540 dp
+        // Horizontal de referencia: 800 dp de ancho, panel hasta 540 dp
         // utiles; densidad 3 (2400x1080).
         HistoryUi.StatsFit fitOverlay =
                 HistoryUi.fitCompactViewerStats(
@@ -677,11 +677,11 @@ public class TestHistoryUi {
                         HistoryUi.ALTITUDE_NONE)
                         .equals("Introducir altitud"),
                 "altitud: boton sin valor invita a introducirla");
-        check(HistoryUi.altitudeButtonLabel(640)
-                        .equals("Altitud: 640 m"),
+        check(HistoryUi.altitudeButtonLabel(120)
+                        .equals("Altitud: 120 m"),
                 "altitud: boton muestra el valor guardado");
-        check(HistoryUi.altitudeButtonLabel(641)
-                        .equals("Altitud: 641 m"),
+        check(HistoryUi.altitudeButtonLabel(121)
+                        .equals("Altitud: 121 m"),
                 "altitud: al cambiarla el texto cambia con ella");
         check(HistoryUi.parseAltitude("") == HistoryUi.ALTITUDE_NONE
                 && HistoryUi.parseAltitude("  ")
@@ -689,9 +689,9 @@ public class TestHistoryUi {
                 && HistoryUi.parseAltitude(null)
                         == HistoryUi.ALTITUDE_NONE,
                 "altitud: vacio la quita");
-        check(HistoryUi.parseAltitude("640") == 640
-                && HistoryUi.parseAltitude(" 640,4 ") == 640
-                && HistoryUi.parseAltitude("640.6") == 641
+        check(HistoryUi.parseAltitude("120") == 120
+                && HistoryUi.parseAltitude(" 120,4 ") == 120
+                && HistoryUi.parseAltitude("120.6") == 121
                 && HistoryUi.parseAltitude("-12") == -12,
                 "altitud: entero y decimal con coma redondean");
         check(HistoryUi.parseAltitude("abc")
@@ -725,7 +725,7 @@ public class TestHistoryUi {
         check(HistoryUi.parseAltitude("7000")
                 == HistoryUi.ALTITUDE_INVALID,
                 "v4.6 altitud fuera de rango plausible rechazada");
-        check(HistoryUi.parseAltitude("640,6") == 641,
+        check(HistoryUi.parseAltitude("120,6") == 121,
                 "v4.6 altitud decimal redondea (avisado en UI)");
 
 
@@ -758,6 +758,46 @@ public class TestHistoryUi {
             st47.pressureAt = now47 - 16 * 60000L;
             check(!st47.pressureRecent(now47),
                     "v4.7 L6 presion caducada >15 min");
+        }
+
+        // ---- Auditoria seguridad v4.8 (M2/B2/B5) ----
+        {
+            StringBuilder diag = new StringBuilder();
+            boolean allFit = true;
+            for (int i = 0; i < 5000; i++) {
+                allFit &= HistoryUi.appendCapped(diag,
+                        "trama tardia numero " + i + "\n", 60000);
+            }
+            check(!allFit && diag.length() <= 60000
+                    && diag.toString().contains("acotado"),
+                    "M2 appendCapped acota diagnostico: "
+                            + diag.length());
+            check(HistoryUi.validSalt("0123456789abcdef0123456789abcdef")
+                    && !HistoryUi.validSalt("")
+                    && !HistoryUi.validSalt("abcd")
+                    && !HistoryUi.validSalt(null)
+                    && !HistoryUi.validSalt(
+                            "0123456789abcdef0123456789abcdeg"),
+                    "B5 sal valida solo 32 hex");
+            StringBuilder h64 = new StringBuilder();
+            for (int i = 0; i < 64; i++) h64.append('a');
+            check(HistoryUi.validHash(h64.toString())
+                    && !HistoryUi.validHash("abc")
+                    && !HistoryUi.validHash(null),
+                    "B5 huella valida solo 64 hex");
+            check(HistoryUi.altitudeOrNone(650) == 650
+                    && HistoryUi.altitudeOrNone(99999)
+                            == HistoryUi.ALTITUDE_NONE
+                    && HistoryUi.altitudeOrNone(Integer.MAX_VALUE)
+                            == HistoryUi.ALTITUDE_NONE,
+                    "B2 altitud cargada fuera de rango descartada");
+            check(Float.isNaN(HistoryUi.seaLevelPressure(
+                    Float.POSITIVE_INFINITY, 650, 15))
+                    && Float.isNaN(HistoryUi.seaLevelPressure(
+                            950, 99999, 15))
+                    && Float.isFinite(HistoryUi.seaLevelPressure(
+                            950, 650, Float.POSITIVE_INFINITY)),
+                    "B2 presion nivel mar sin Infinity ni altitud imposible");
         }
 
         System.out.println("TestHistoryUi: " + checks

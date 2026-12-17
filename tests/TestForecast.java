@@ -1,5 +1,7 @@
 import es.bar218hg.estacion.IceAlert;
 import es.bar218hg.estacion.ForecastModel;
+import es.bar218hg.estacion.ForecastStabilizer;
+import es.bar218hg.estacion.StatusExpiry;
 import java.util.TimeZone;
 
 /** Tests v3.17: previsión 12 h presión+Exterior y aprendizaje. */
@@ -14,7 +16,7 @@ public class TestForecast {
     static ForecastModel.Input base() {
         ForecastModel.Input in = new ForecastModel.Input();
         in.hourLocal = 10; in.month = 12; in.quality = 0.95;
-        in.seaPressure = 1024.3; in.homePressure = 952.5;
+        in.seaPressure = 1024.3; in.homePressure = 1010.0;
         in.dp3 = 0.8; in.dp6 = 1.6; in.dp12 = 2.5; in.dp24 = 3;
         in.extTemp = 3.9; in.extHum = 70;
         in.dHum6 = -4; in.dDew6 = -0.5; in.dTemp6 = 1;
@@ -34,7 +36,7 @@ public class TestForecast {
         for (int i = 0; i < hours; i++) {
             d.tMin[i] = t0 + i * 60L;
             d.sea[i] = p0 + dpPerHour * i;
-            d.home[i] = d.sea[i] - 72;
+            d.home[i] = d.sea[i] - 14;
             d.temp[i] = temp;
             d.hum[i] = Math.max(5, Math.min(100, hum + dHumPerHour * i));
         }
@@ -42,7 +44,7 @@ public class TestForecast {
     }
 
     public static void main(String[] args) {
-        TimeZone.setDefault(TimeZone.getTimeZone("Europe/Madrid"));
+        TimeZone.setDefault(TimeZone.getTimeZone("Europe/Paris"));
 
         // Anticiclón del boceto aprobado
         ForecastModel.Output o = ForecastModel.predict(base(), null);
@@ -180,10 +182,19 @@ public class TestForecast {
                         < 2048,
                 "estado aprendizaje <2 KB: " + enc.length() + " chars");
         ForecastModel.Learning l3 = ForecastModel.Learning.decode(enc);
-        check(l3.processedThroughMin == wm
+        // B1: la serie sintetica termina en el futuro; una marca
+        // futura se reinicia al leer (en uso real nunca pasa de
+        // ahora-12 h), pero los agregados acotados se conservan.
+        check(l3.processedThroughMin == 0
                 && Math.abs(l3.bias[ForecastModel.STABLE_COLD]
                         - l2.bias[ForecastModel.STABLE_COLD]) < 0.06,
-                "persistencia agregados+marca de agua");
+                "persistencia agregados, marca futura reiniciada");
+        long validWm = System.currentTimeMillis() / 60000L - 720;
+        l2.processedThroughMin = validWm;
+        check(ForecastModel.Learning.decode(l2.encode())
+                        .processedThroughMin == validWm,
+                "persistencia marca de agua valida intacta");
+        l2.processedThroughMin = wm;
 
         // Una conexión nueva aporta ~24 casos
         ForecastModel.SeriesData d3 = series(24 * 21, 1020, 0.02, 4, 65, 0);
@@ -297,6 +308,375 @@ public class TestForecast {
             check(lg.processedThroughMin > g47.tMin[48]
                     && trained47 > 0,
                     "v4.7 L1 hueco permanente saltado, aprendizaje sigue");
+        }
+
+
+        // ===== v4.8 medidas 1-5 =====
+        {
+            // 1) Sin tendencia pero con icono de consola: la de
+            // la estación, diciéndolo; nunca «Datos insuficientes»
+            ForecastModel.Input st = base();
+            st.dp3 = Double.NaN; st.dp6 = Double.NaN;
+            st.allowStationFallback = true;
+            st.stationForecast = 2; // lluvia en la consola
+            st.stationForecastAgeMin = 1;
+            ForecastModel.Output so = ForecastModel.predict(st, null);
+            check(so.source == ForecastModel.SOURCE_STATION
+                    && so.regime == ForecastModel.RAIN
+                    && so.icon == ForecastModel.ICON_RAIN
+                    && so.subphrase.contains("estación")
+                    && !so.phrase.contains("insuficientes"),
+                    "v4.8 datos insuficientes -> icono consola lluvia");
+            st.stationForecast = 3;
+            so = ForecastModel.predict(st, null);
+            check(so.phrase.equals("Soleado")
+                    && so.icon == ForecastModel.ICON_SUN,
+                    "v4.8 icono consola soleado");
+            // Sin icono (5 = sin datos): equivalente por presión
+            st.stationForecast = 5;
+            st.pressureAgeMin = 1;
+            st.seaPressure = 1002; st.dp3 = -2; st.dp6 = -4;
+            st.extTemp = Double.NaN; st.extHum = Double.NaN;
+            so = ForecastModel.predict(st, null);
+            check(so.source == ForecastModel.SOURCE_STATION_EQUIV
+                    && so.regime == ForecastModel.RAIN
+                    && so.subphrase.contains("estación"),
+                    "v4.8 sin icono -> equivalente por presión");
+            // Icono caducado y presión caducada: no se inventa
+            st.stationForecast = 3;
+            st.stationForecastAgeMin = 300;
+            st.pressureAgeMin = 300;
+            check(ForecastModel.predict(st, null).regime
+                    == ForecastModel.UNKNOWN,
+                    "v4.8 estación caducada no se muestra como actual");
+            // En entrenamiento (fallback apagado) sigue UNKNOWN:
+            // no se aprende de la previsión ajena
+            st.allowStationFallback = false;
+            st.stationForecastAgeMin = 1;
+            st.pressureAgeMin = 1;
+            st.dp3 = Double.NaN; st.dp6 = Double.NaN;
+            st.extTemp = 8; st.extHum = 70;
+            check(ForecastModel.predict(st, null).regime
+                    == ForecastModel.UNKNOWN,
+                    "v4.8 sin fallback en retrospectivo");
+
+            // 2) Mensaje verde: 30 min o reabrir, lo primero;
+            // nuevo reinicia, repetir el mismo no alarga
+            StatusExpiry se = new StatusExpiry();
+            long t0 = 1000000L;
+            se.show("Hora ajustada", t0, 1L);
+            check(se.visible(t0 + 29 * 60000L, 1L)
+                    && !se.visible(t0 + 30 * 60000L, 1L),
+                    "v4.8 verde caduca a los 30 min");
+            check(!se.visible(t0 + 5 * 60000L, 2L),
+                    "v4.8 verde caduca al reabrir la app");
+            se.show("Hora ajustada", t0 + 20 * 60000L, 1L);
+            check(!se.visible(t0 + 31 * 60000L, 1L),
+                    "v4.8 repetir el mismo verde no alarga");
+            se.show("Otra cosa nueva", t0 + 20 * 60000L, 1L);
+            check(se.visible(t0 + 49 * 60000L, 1L)
+                    && !se.visible(t0 + 50 * 60000L, 1L),
+                    "v4.8 verde nuevo reinicia el plazo");
+
+            // 3) Lluvia frente a niebla por humedad/rocío
+            ForecastModel.Input rainIn = base();
+            rainIn.hourLocal = 15; rainIn.seaPressure = 1012;
+            rainIn.dp3 = -1.2; rainIn.dp6 = -2.5;
+            rainIn.extTemp = 11; rainIn.extHum = 88;
+            rainIn.dHum1 = 3; rainIn.dHum3 = 8; rainIn.dHum6 = 16;
+            rainIn.dDew3 = 1.2; rainIn.dDew6 = 2.2;
+            rainIn.dSpread3 = -1;
+            check(ForecastModel.wetSignal(rainIn,
+                    11 - ForecastModel.dewPoint(11, 88))
+                    == ForecastModel.WET_RAIN,
+                    "v4.8 HR+rocío suben y presión baja: lluvia");
+            ForecastModel.Input fogIn = base();
+            fogIn.hourLocal = 5; fogIn.seaPressure = 1022;
+            fogIn.dp3 = 0; fogIn.dp6 = 0.3;
+            fogIn.extTemp = 4; fogIn.extHum = 97;
+            fogIn.dHum3 = 6; fogIn.dHum6 = 12;
+            fogIn.dDew3 = 0.1; fogIn.dDew6 = 0;
+            fogIn.dTemp3 = -1.2; fogIn.dTemp6 = -2.5;
+            fogIn.dSpread3 = -1.3;
+            check(ForecastModel.wetSignal(fogIn,
+                    4 - ForecastModel.dewPoint(4, 97))
+                    == ForecastModel.WET_FOG,
+                    "v4.8 saturación nocturna tranquila: niebla");
+            ForecastModel.Output fo = ForecastModel.predict(fogIn, null);
+            check(fo.regime == ForecastModel.FOG_FROST
+                    && fo.wetSignal == ForecastModel.WET_FOG,
+                    "v4.8 niebla de radiación no se dice lluvia: "
+                            + fo.phrase);
+            ForecastModel.Output ro = ForecastModel.predict(rainIn, null);
+            check((ro.regime == ForecastModel.RAIN
+                    || ro.regime == ForecastModel.WORSEN_RAIN)
+                    && ro.wetSignal == ForecastModel.WET_RAIN,
+                    "v4.8 entrada húmeda con frente: lluvia "
+                            + ro.phrase);
+            for (String r : ro.reasons) {
+                check(r.length() <= 46,
+                        "v4.8 motivo lluvia cabe: " + r);
+            }
+            for (String r : fo.reasons) {
+                check(r.length() <= 46,
+                        "v4.8 motivo niebla cabe: " + r);
+            }
+            // HR alta solo por enfriamiento vespertino, rocío
+            // quieto y presión alta: no lluvia
+            ForecastModel.Input cool = base();
+            cool.hourLocal = 21; cool.seaPressure = 1024;
+            cool.dp3 = 0.3; cool.dp6 = 0.6;
+            cool.extTemp = 6; cool.extHum = 90;
+            cool.dHum3 = 9; cool.dHum6 = 15;
+            cool.dDew3 = -0.2; cool.dDew6 = -0.4;
+            cool.dTemp6 = -3;
+            check(ForecastModel.wetSignal(cool,
+                    6 - ForecastModel.dewPoint(6, 90))
+                    != ForecastModel.WET_RAIN,
+                    "v4.8 HR sube al enfriar sin rocío: no lluvia");
+
+            // 4) Pesos preajustados: probabilidades sanas y
+            // adaptación local acotada sin fuga
+            ForecastModel.Output dry = ForecastModel.predict(base(), null);
+            check(dry.pRain > 0 && dry.pRain < 0.15,
+                    "v4.8 modelo anticiclón pLluvia baja: " + dry.pRain);
+            check(ro.pRain > 0.5,
+                    "v4.8 modelo frente húmedo pLluvia alta: "
+                            + ro.pRain);
+            check(ForecastModel.features(base(), -1, 5).length == 26,
+                    "v4.8 modelo 26 rasgos");
+            // Etiquetas proxy: episodio de niebla tranquila no
+            // es lluvia; episodio húmedo con presión cayendo sí
+            ForecastModel.SeriesData fogSeries = series(72, 1022, 0.0,
+                    3, 97, 0);
+            ForecastModel.Outcome foc = ForecastModel.outcomeAt(
+                    fogSeries, fogSeries.tMin[30]);
+            check(foc.labelsReady && !foc.rainProxy && foc.fogProxy,
+                    "v4.8 etiqueta: niebla tranquila no es lluvia");
+            ForecastModel.SeriesData rainSeries = series(72, 1015,
+                    -0.6, 10, 95, 0);
+            ForecastModel.Outcome roc = ForecastModel.outcomeAt(
+                    rainSeries, rainSeries.tMin[30]);
+            check(roc.rainProxy && roc.worsenProxy,
+                    "v4.8 etiqueta: húmedo cayendo es lluvia proxy");
+            // Adaptación: aciertos/fallos repetidos mueven el
+            // desplazamiento con límite duro, nunca los pesos
+            ForecastModel.Learning lh = new ForecastModel.Learning();
+            for (int i = 0; i < 200; i++) {
+                ForecastModel.Record r = new ForecastModel.Record();
+                r.regime = ForecastModel.RAIN; r.confidence = 70;
+                r.hasProbs = true;
+                r.probs[ForecastModel.HEAD_RAIN] = 0.9;
+                ForecastModel.Outcome ocH = new ForecastModel.Outcome();
+                ocH.samples = 12; ocH.wetFraction = 0;
+                ocH.firstSampleMin = 0; ocH.lastSampleMin = 660;
+                ocH.maxGapMin = 60; ocH.labelsReady = true;
+                ocH.rainProxy = false;
+                lh.evaluate(r, ocH);
+            }
+            check(lh.headOffset[ForecastModel.HEAD_RAIN] < -0.1
+                    && lh.headOffset[ForecastModel.HEAD_RAIN]
+                            >= -ForecastModel.Learning.MAX_HEAD_OFFSET,
+                    "v4.8 adaptación cabeza lluvia baja acotada: "
+                            + lh.headOffset[ForecastModel.HEAD_RAIN]);
+            ForecastModel.Learning lh2 =
+                    ForecastModel.Learning.decode(lh.encode());
+            check(Math.abs(lh2.headOffset[ForecastModel.HEAD_RAIN]
+                    - lh.headOffset[ForecastModel.HEAD_RAIN]) < 0.001
+                    && lh.encode().length() < 2048,
+                    "v4.8 persistencia v5 cabezas <2 KB");
+            // Compatibilidad: estado v4 antiguo se sigue leyendo
+            ForecastModel.Learning old = new ForecastModel.Learning();
+            old.bias[1] = 0.1;
+            String v4 = old.encode().replaceFirst("v5", "v4");
+            // recortar las cabezas para simular el formato v4
+            String[] parts = v4.split(";");
+            StringBuilder v4only = new StringBuilder(parts[0]);
+            for (int i = 1; i <= 11; i++) {
+                v4only.append(';').append(parts[i]);
+            }
+            ForecastModel.Learning oldDec =
+                    ForecastModel.Learning.decode(v4only.toString());
+            check(Math.abs(oldDec.bias[1] - 0.1) < 0.001
+                    && oldDec.headOffset[0] == 0,
+                    "v4.8 estado v4 compatible");
+            // Sin fuga en el lote: entrenar no cambia los rasgos
+            // ni las probabilidades reconstruidas de horas pasadas
+            ForecastModel.SeriesData ds = series(24 * 20, 1012, -0.05,
+                    9, 80, 0.1);
+            long tt = ds.tMin[200];
+            ForecastModel.Input inBefore =
+                    ForecastModel.inputAt(ds, tt);
+            double pBefore = ForecastModel.predict(inBefore, null).pRain;
+            for (int i = 201; i < ds.n; i++) {
+                ds.sea[i] = 980; ds.hum[i] = 100; ds.temp[i] = 20;
+            }
+            double pAfter = ForecastModel.predict(
+                    ForecastModel.inputAt(ds, tt), null).pRain;
+            check(pBefore == pAfter,
+                    "v4.8 probabilidades sin fuga de futuro");
+
+            // 5) Estabilidad: ni categoría ni confianza saltan
+            // a los 5/15 min; cambio grande sostenido sí pasa
+            ForecastStabilizer stab = new ForecastStabilizer();
+            long now = 1700000000000L;
+            ForecastModel.Output a = ForecastModel.predict(base(), null);
+            ForecastModel.Output shown = stab.update(a, now);
+            check(shown.regime == a.regime, "v4.8 estable: primera pasa");
+            int conf0 = shown.confidence;
+            // A los 5 min entra un frente de golpe (una vez)
+            ForecastModel.Input jump = base();
+            jump.seaPressure = 1004; jump.dp3 = -3; jump.dp6 = -5;
+            jump.extTemp = 10; jump.extHum = 92;
+            jump.dHum3 = 10; jump.dDew3 = 1.5;
+            ForecastModel.Output b = ForecastModel.predict(jump, null);
+            shown = stab.update(b, now + 5 * 60000L);
+            check(shown.regime == a.regime,
+                    "v4.8 estable: no salta de categoría a 5 min");
+            check(Math.abs(shown.confidence - conf0) <= 2,
+                    "v4.8 estable: confianza no salta a 5 min");
+            // Sostenido 10 min más y es grande: pasa
+            shown = stab.update(ForecastModel.predict(jump, null),
+                    now + 16 * 60000L);
+            check(shown.regime == b.regime,
+                    "v4.8 estable: cambio grande sostenido pasa");
+            // Confianza misma categoría: salto bruto recortado
+            ForecastStabilizer stab2 = new ForecastStabilizer();
+            ForecastModel.Output c1 = ForecastModel.predict(base(), null);
+            stab2.update(c1, now);
+            ForecastModel.Output c2 = ForecastModel.predict(base(), null);
+            c2.confidence = Math.min(99, c1.confidence + 30);
+            ForecastModel.Output cShown =
+                    stab2.update(c2, now + 15 * 60000L);
+            check(cShown.confidence - c1.confidence <= 4,
+                    "v4.8 estable: confianza recortada a 15 min: "
+                            + c1.confidence + "->" + cShown.confidence);
+            // Tras >1 h (reabrir / día siguiente) pasa lo nuevo
+            ForecastStabilizer stab3 = ForecastStabilizer.decode(
+                    stab2.encode());
+            ForecastModel.Output dShown = stab3.update(
+                    ForecastModel.predict(jump, null),
+                    now + 15 * 60000L + 61 * 60000L);
+            check(dShown.regime == b.regime,
+                    "v4.8 estable: tras 1 h se acepta lo nuevo");
+            // La de la estación no pisa la última de la app
+            ForecastModel.Input stIn = base();
+            stIn.allowStationFallback = true;
+            stIn.stationForecast = 2; stIn.stationForecastAgeMin = 0;
+            stIn.dp3 = Double.NaN; stIn.dp6 = Double.NaN;
+            ForecastModel.Output stOut =
+                    stab2.update(ForecastModel.predict(stIn, null),
+                            now + 20 * 60000L);
+            check(stOut.source == ForecastModel.SOURCE_STATION,
+                    "v4.8 estable: estación se muestra tal cual");
+        }
+
+        // ---- Auditoria seguridad v4.8 (B1/B2) ----
+        {
+            // effectiveN/headN envenenados (x=NaN, enormes) y
+            // marca futura: saneados, no bloquean para siempre.
+            StringBuilder enc48 = new StringBuilder("v5;");
+            enc48.append(System.currentTimeMillis() / 60000L + 100000);
+            for (int i = 0; i < 10; i++) enc48.append(";0,0,999999999");
+            for (int h = 0; h < 4; h++) enc48.append(";0,x");
+            ForecastModel.Learning poison =
+                    ForecastModel.Learning.decode(enc48.toString());
+            check(poison.processedThroughMin == 0
+                    && poison.effectiveN[0]
+                            == ForecastModel.Learning.MAX_EFFECTIVE_N
+                    && poison.headN[0] == 0,
+                    "B1 decode: conteos acotados y marca futura a 0");
+            StringBuilder shortEnc = new StringBuilder("v5;0");
+            for (int i = 0; i < 10; i++) shortEnc.append(";0,0,0");
+            check(ForecastModel.Learning.decode(
+                    shortEnc.toString()).effectiveN[0] == 0,
+                    "B1 decode corto valido sigue leyendose");
+            StringBuilder huge = new StringBuilder("v5;0");
+            for (int i = 0; i < 5000; i++) huge.append(";0,0,0");
+            check(ForecastModel.Learning.decode(huge.toString())
+                    .processedThroughMin == 0,
+                    "B1 decode enorme rechazado sin parsear");
+            // NaN en memoria: evaluate lo recupera (antes NaN*decay+1).
+            ForecastModel.Learning nanL = new ForecastModel.Learning();
+            nanL.effectiveN[ForecastModel.STABLE_COLD] = Double.NaN;
+            nanL.headN[ForecastModel.HEAD_RAIN] = Double.NaN;
+            ForecastModel.Record nr = new ForecastModel.Record();
+            nr.regime = ForecastModel.STABLE_COLD; nr.confidence = 82;
+            nr.hasProbs = true;
+            nr.probs[ForecastModel.HEAD_RAIN] = Double.POSITIVE_INFINITY;
+            ForecastModel.Outcome noc = new ForecastModel.Outcome();
+            noc.samples = 12; noc.wetFraction = 0; noc.humMean = 60;
+            noc.firstSampleMin = 0; noc.lastSampleMin = 660;
+            noc.maxGapMin = 60; noc.labelsReady = true;
+            check(nanL.evaluate(nr, noc)
+                    && nanL.effectiveN[ForecastModel.STABLE_COLD] == 1,
+                    "B1 evaluate: effectiveN NaN se recupera a 1");
+            // Marca futura en memoria no bloquea el entrenamiento.
+            ForecastModel.SeriesData sd = series(24 * 20, 1015, 0.05,
+                    8, 70, 0);
+            ForecastModel.Learning fut = new ForecastModel.Learning();
+            fut.processedThroughMin = Long.MAX_VALUE / 2;
+            long sdNow = sd.tMin[sd.n - 1] + 60;
+            int trainedFut = fut.trainRetrospective(sd, 1500, sdNow);
+            check(trainedFut > 0
+                    && fut.processedThroughMin <= sdNow,
+                    "B1 marca futura/overflow: reaprende, no bloquea");
+            // Estabilizador: estado corrupto se descarta entero.
+            long nowMs = System.currentTimeMillis();
+            String badStab = "1;500;" + nowMs + ";" + nowMs
+                    + ";999;Frase;Sub";
+            ForecastModel.Output so = ForecastStabilizer
+                    .decode(badStab).update(
+                            ForecastModel.predict(base(), null), nowMs);
+            check(so.confidence >= 0 && so.confidence <= 100
+                    && so.phrase.length() <= 80,
+                    "B1 estabilizador decode corrupto descartado");
+            StringBuilder longPhrase = new StringBuilder();
+            for (int i = 0; i < 600; i++) longPhrase.append('x');
+            String longStab = "1;50;" + nowMs + ";" + nowMs
+                    + ";1;" + longPhrase + ";Sub";
+            check(ForecastStabilizer.decode(longStab)
+                    .encode().length() <= 512,
+                    "B1 estabilizador frase enorme no persiste");
+            // EMA: dato caducado no se reinyecta como fresco y
+            // cambiar de estacion resetea el suavizado.
+            ForecastStabilizer.LiveSmoother sm =
+                    new ForecastStabilizer.LiveSmoother();
+            ForecastModel.Input in1 = base();
+            in1.extTemp = 10; in1.seaPressure = 1020;
+            sm.apply(in1, nowMs, "est_a", true, true);
+            ForecastModel.Input in2 = base();
+            in2.extTemp = 20; in2.seaPressure = 1000;
+            sm.apply(in2, nowMs + 60000, "est_a", true, true);
+            check(in2.extTemp > 10 && in2.extTemp < 20,
+                    "B1 EMA suaviza dato fresco: " + in2.extTemp);
+            ForecastModel.Input in3 = base();
+            in3.extTemp = 5; in3.seaPressure = 990;
+            in3.extAgeMin = 600; in3.pressureAgeMin = 600;
+            sm.apply(in3, nowMs + 120000, "est_a", false, false);
+            check(in3.extTemp == 5 && in3.seaPressure == 990,
+                    "B1 EMA no reinyecta caducado como fresco");
+            ForecastModel.Input in4 = base();
+            in4.extTemp = 30;
+            sm.apply(in4, nowMs + 180000, "est_b", true, false);
+            check(in4.extTemp == 30,
+                    "B1 EMA resetea al cambiar de estacion");
+            // Infinity no es dato (B2).
+            check(Double.isNaN(ForecastModel.dewPoint(
+                    Double.POSITIVE_INFINITY, 80))
+                    && Double.isNaN(ForecastModel.dewPoint(10,
+                            Double.POSITIVE_INFINITY)),
+                    "B2 rocio con Infinity es NaN");
+            ForecastModel.Input inf = base();
+            inf.seaPressure = Double.POSITIVE_INFINITY;
+            inf.extTemp = Double.NEGATIVE_INFINITY;
+            inf.extHum = Double.POSITIVE_INFINITY;
+            inf.dp3 = Double.POSITIVE_INFINITY;
+            ForecastModel.Output infOut =
+                    ForecastModel.predict(inf, null);
+            check(infOut.confidence >= 0 && infOut.confidence <= 100
+                    && !Double.isInfinite(infOut.pRain),
+                    "B2 predict con Infinity no da valores absurdos");
         }
 
         System.out.println("TestForecast: " + checks + " comprobaciones OK");
