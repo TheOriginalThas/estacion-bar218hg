@@ -567,8 +567,8 @@ public class TestForecast {
             ForecastModel.Output stOut =
                     stab2.update(ForecastModel.predict(stIn, null),
                             now + 20 * 60000L);
-            check(stOut.source == ForecastModel.SOURCE_STATION,
-                    "v4.8 estable: estación se muestra tal cual");
+            check(stOut.source == ForecastModel.SOURCE_APP,
+                    "v4.10 estable: estacion no parpadea tras valida");
 
             // v4.9: tras bajar el histórico, recálculo forzado
             // sin freeze (categoría y confianza al momento, a
@@ -602,10 +602,23 @@ public class TestForecast {
             ForecastModel.Output stForced = stab4.forceUpdate(
                     ForecastModel.predict(stIn, null),
                     now + 12 * 60000L);
-            check(stForced.source == ForecastModel.SOURCE_STATION
+            // v4.10: transitorio estacion/UNKNOWN no parpadea:
+            // se mantiene la ultima valida reciente.
+            check(stForced.source == ForecastModel.SOURCE_APP
+                    && stForced.regime == fJump.regime
                     && stab4.encode().contains(
                             String.valueOf(fJump.regime)),
-                    "v4.9 forzado: estación no pisa la de la app");
+                    "v4.10 forzado: estacion transitoria no parpadea");
+            ForecastModel.Output unk = new ForecastModel.Output();
+            ForecastModel.Output unkShown = stab4.update(
+                    unk, now + 13 * 60000L);
+            check(unkShown.regime == fJump.regime,
+                    "v4.10 UNKNOWN transitorio mantiene la valida");
+            // Sin prevision previa si se muestra la estacion.
+            ForecastStabilizer stabNew = new ForecastStabilizer();
+            check(stabNew.update(ForecastModel.predict(stIn, null),
+                    now).source == ForecastModel.SOURCE_STATION,
+                    "v4.10 sin previa: estacion tal cual");
         }
 
         // ---- Auditoria seguridad v4.8 (B1/B2) ----
@@ -714,6 +727,33 @@ public class TestForecast {
             check(infOut.confidence >= 0 && infOut.confidence <= 100
                     && !Double.isInfinite(infOut.pRain),
                     "B2 predict con Infinity no da valores absurdos");
+            // v4.10 regresion 21:13: ultima hora archivada hace
+            // 73 min y sin trama fresca al reconectar. La
+            // tendencia se ancla a esa muestra: prevision
+            // propia, no la equivalente de la estacion.
+            ForecastModel.SeriesData arch = series(72, 1000, 0.45,
+                    8, 68, 0);
+            long lastArch = arch.tMin[arch.n - 1];
+            ForecastModel.Input recon = ForecastModel.inputAt(
+                    arch, lastArch + 73);
+            recon.allowStationFallback = true;
+            check(recon.extAgeMin == 73
+                    && !Double.isNaN(recon.dp6)
+                    && !Double.isNaN(recon.dp3),
+                    "v4.10 tendencia anclada a ultima muestra (73 min): dp6="
+                            + recon.dp6);
+            ForecastModel.Output reconOut =
+                    ForecastModel.predict(recon, null);
+            check(reconOut.source == ForecastModel.SOURCE_APP,
+                    "v4.10 reconectar sin trama fresca: prevision propia, no equivalente: "
+                            + reconOut.phrase);
+            // Y con mas de 2 h si degrada (no son actuales).
+            ForecastModel.Input oldIn = ForecastModel.inputAt(
+                    arch, lastArch + 181);
+            oldIn.allowStationFallback = true;
+            check(ForecastModel.predict(oldIn, null).source
+                    != ForecastModel.SOURCE_APP,
+                    "v4.10 datos >2 h siguen sin ser actuales");
         }
 
         System.out.println("TestForecast: " + checks + " comprobaciones OK");
