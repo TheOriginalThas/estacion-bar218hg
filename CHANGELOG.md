@@ -8,6 +8,92 @@ All notable changes to this project are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [4.17] - 2026-12-18
+
+### Corregido / Fixed
+
+- Las tarjetas de sensor ya no repiten la edad dos veces:
+  queda solo el aviso corto de arriba («· hace 3 h 16 min»)
+  y desaparece la línea «Valores de hace X, no actuales» de
+  debajo. Además, los últimos mín/máx de temperatura y
+  humedad de cada sensor se guardan y vuelven a salir al
+  reabrir sin conectar, en vez de desaparecer. / Sensor
+  cards no longer repeat the age twice: only the short note
+  at the top ("· 3 h 16 min ago") remains and the "Values
+  from X ago, not current" line below is gone. Each
+  sensor's last temperature and humidity min/max are also
+  kept and shown again when reopening without connecting,
+  instead of disappearing.
+
+## [4.16] - 2026-12-18
+
+### Corregido / Fixed
+
+- La línea amarilla con la edad de la previsión retenida
+  («Previsión de hace 1 h 30 min») ya no envuelve a dos
+  líneas ni tapa el subtítulo de la tarjeta: texto más
+  corto y auto-ajuste medido contra el ancho real ya
+  maquetado, reajustado si ese ancho llega después o
+  cambia. / The yellow line with the held forecast's age
+  ("Forecast from 1 h 30 min ago") no longer wraps onto
+  two lines or covers the card subtitle: shorter text and
+  auto-fit measured against the real laid-out width,
+  refitted if that width arrives later or changes.
+
+## [4.15] - 2026-12-18
+
+### Corregido / Fixed
+
+- La última previsión válida de la app se conserva entre
+  aperturas y se muestra con su edad («Última previsión de
+  hace 2 h 50 min») en vez de caer a «Datos insuficientes»
+  cuando los datos tienen más de dos horas. Durante la
+  conexión o la descarga tampoco parpadea a insuficiente si
+  ya había una válida: se mantiene, con sus motivos, hasta
+  tener la nueva. / The app's last valid forecast is kept
+  across reopenings and shown with its age ("Last forecast
+  from 2 h 50 min ago") instead of falling back to
+  "insufficient data" when the data is over two hours old.
+  It no longer flickers to insufficient while connecting or
+  downloading either: the valid forecast, with its reasons,
+  stays until the new one arrives.
+
+## [4.14] - 2026-12-18
+
+### Corregido / Fixed
+
+- El último estado de batería conocido de cada sensor ya no
+  caduca a los 30 minutos: aguanta hasta conectar de nuevo y
+  se conserva entre aperturas. «?» solo si nunca se supo. /
+  Each sensor's last known battery state no longer expires
+  after 30 minutes: it holds until the next connection and
+  survives reopening the app. "?" only if it was never known.
+
+## [4.13] - 2026-12-17
+
+### Corregido / Fixed
+
+- Icono de batería del sensor con tres estados: sin trama
+  reciente «?», batería correcta verde llena sin «?» y
+  batería baja roja con «!». Antes la correcta se pintaba
+  como desconocida. / Sensor battery icon with three states:
+  no recent frame "?", OK battery full green with no "?", and
+  low battery red with "!". OK used to render as unknown.
+
+## [4.12] - 2026-12-17
+
+### Corregido / Fixed
+
+- Icono de batería del sensor en la cabecera de la tarjeta,
+  como antes de la 4.11, en vez del texto «Batería del
+  sensor: correcta». / Sensor battery icon back in the card
+  header, as before 4.11, instead of the "sensor battery:
+  OK" text.
+- En Histórico, las fechas del rango van en una sola línea
+  y la letra se autoajusta para que quepa entera sin
+  truncarse. / In History, the range dates sit on a single
+  line and the type auto-fits so it fits whole, untruncated.
+
 ## [4.11] - 2026-12-17
 
 ### Corregido / Fixed
