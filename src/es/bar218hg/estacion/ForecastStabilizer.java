@@ -25,6 +25,11 @@ public class ForecastStabilizer {
     private int shownConfidence = 35;
     private long lastChangeMs = 0;
     private long lastUpdateMs = 0;
+    // v4.15: cuando se calculo lo mostrado y sus motivos, para
+    // que la ultima valida persista entera entre aperturas.
+    private long shownAtMs = 0;
+    private final java.util.List<String> shownReasons =
+            new java.util.ArrayList<String>();
     private int candidateRegime = ForecastModel.UNKNOWN;
     private long candidateSinceMs = 0;
     private int candidateCount = 0;
@@ -40,6 +45,16 @@ public class ForecastStabilizer {
         return t.length() > max ? t.substring(0, max) : t;
     }
 
+    private void copyReasons(ForecastModel.Output raw) {
+        shownReasons.clear();
+        if (raw == null) return;
+        for (String r : raw.reasons) {
+            if (shownReasons.size() >= 3) break;
+            String c = capPhrase(r, 100);
+            if (c.length() > 0) shownReasons.add(c);
+        }
+    }
+
     private void accept(ForecastModel.Output raw, long nowMs) {
         shownRegime = raw.regime;
         shownPhrase = capPhrase(raw.phrase, 80);
@@ -47,8 +62,37 @@ public class ForecastStabilizer {
         shownIcon = raw.icon;
         shownConfidence = clampConfidence(raw.confidence);
         lastChangeMs = nowMs;
+        shownAtMs = nowMs;
+        copyReasons(raw);
         candidateRegime = ForecastModel.UNKNOWN;
         candidateCount = 0;
+    }
+
+    private boolean hasShown() {
+        return shownRegime != ForecastModel.UNKNOWN
+                && shownPhrase.length() > 0
+                && (shownAtMs > 0 || lastUpdateMs > 0);
+    }
+
+    private long shownAgeMin(long nowMs) {
+        long at = shownAtMs > 0 ? shownAtMs : lastUpdateMs;
+        if (at <= 0) return -1;
+        return Math.max(0, (nowMs - at) / 60000L);
+    }
+
+    private ForecastModel.Output heldOutput(long nowMs) {
+        ForecastModel.Output held = new ForecastModel.Output();
+        held.regime = shownRegime;
+        held.phrase = shownPhrase;
+        held.subphrase = shownSub;
+        held.icon = shownIcon;
+        held.confidence = shownConfidence;
+        held.confidenceLabel = label(shownConfidence);
+        held.source = ForecastModel.SOURCE_APP;
+        held.held = true;
+        held.heldAgeMin = shownAgeMin(nowMs);
+        held.reasons.addAll(shownReasons);
+        return held;
     }
 
     /** Confianza suavizada: EMA lenta y tope por tiempo pasado. */
@@ -63,33 +107,18 @@ public class ForecastStabilizer {
         return (int) Math.round(target);
     }
 
-    // v4.10: ante una salida transitoria UNKNOWN/estacion
-    // (conexion o descarga en curso) se mantiene la ultima
-    // prevision valida de la app si es reciente; sin parpadeo
-    // a «datos insuficientes». Solo se muestra la de la
-    // estacion si nunca hubo prevision propia o ya es vieja.
+    // v4.15: ante UNKNOWN o la de la estacion se mantiene la
+    // ultima prevision valida de la app, sin caducidad: ni al
+    // reabrir horas despues ni durante conexion/descarga se
+    // pinta «datos insuficientes» si habia una valida. Los
+    // motivos son los de la valida guardada, nunca los de la
+    // salida insuficiente (eso tambien era parpadeo). Solo se
+    // muestra la de la estacion si nunca hubo prevision propia.
     private ForecastModel.Output holdOrRaw(
             ForecastModel.Output raw, long nowMs) {
         candidateRegime = ForecastModel.UNKNOWN;
         candidateCount = 0;
-        if (shownRegime != ForecastModel.UNKNOWN
-                && lastUpdateMs > 0 && nowMs >= lastUpdateMs
-                && nowMs - lastUpdateMs <= GAP_ACCEPT_MS) {
-            ForecastModel.Output held = new ForecastModel.Output();
-            held.regime = shownRegime;
-            held.phrase = shownPhrase;
-            held.subphrase = shownSub;
-            held.icon = shownIcon;
-            held.confidence = shownConfidence;
-            held.confidenceLabel = label(shownConfidence);
-            held.source = ForecastModel.SOURCE_APP;
-            if (raw != null) {
-                held.dew = raw.dew;
-                held.spread = raw.spread;
-                held.reasons.addAll(raw.reasons);
-            }
-            return held;
-        }
+        if (hasShown()) return heldOutput(nowMs);
         return raw;
     }
 
@@ -113,6 +142,8 @@ public class ForecastStabilizer {
             shownIcon = raw.icon;
             shownConfidence = smoothConfidence(
                     clampConfidence(raw.confidence), nowMs);
+            shownAtMs = nowMs;
+            copyReasons(raw);
             candidateRegime = ForecastModel.UNKNOWN;
             candidateCount = 0;
             lastUpdateMs = nowMs;
@@ -153,6 +184,8 @@ public class ForecastStabilizer {
         held.dew = raw.dew;
         held.spread = raw.spread;
         held.source = raw.source;
+        held.held = true;
+        held.heldAgeMin = shownAgeMin(nowMs);
         held.pRain = raw.pRain;
         held.pWorsen = raw.pWorsen;
         held.pImprove = raw.pImprove;
@@ -189,24 +222,35 @@ public class ForecastStabilizer {
     }
 
     public String encode() {
-        if (shownRegime == ForecastModel.UNKNOWN) return "";
-        return shownRegime + ";" + clampConfidence(shownConfidence)
-                + ";" + lastChangeMs + ";" + lastUpdateMs + ";"
-                + shownIcon + ";" + capPhrase(shownPhrase, 80)
-                + ";" + capPhrase(shownSub, 120);
+        if (!hasShown()) return "";
+        StringBuilder b = new StringBuilder();
+        b.append(shownRegime).append(';')
+                .append(clampConfidence(shownConfidence)).append(';')
+                .append(lastChangeMs).append(';')
+                .append(lastUpdateMs).append(';')
+                .append(shownIcon).append(';')
+                .append(capPhrase(shownPhrase, 80)).append(';')
+                .append(capPhrase(shownSub, 120)).append(';')
+                .append(shownAtMs > 0 ? shownAtMs : lastUpdateMs);
+        for (int i = 0; i < 3; i++) {
+            b.append(';').append(i < shownReasons.size()
+                    ? capPhrase(shownReasons.get(i), 100) : "");
+        }
+        return b.toString();
     }
 
     public static ForecastStabilizer decode(String s) {
         ForecastStabilizer f = new ForecastStabilizer();
-        // B1: estado persistido acotado y validado entero; uno
-        // corrupto (confianza/icono imposibles, marcas futuras,
-        // frases de megabytes) se descarta, no se muestra.
-        if (s == null || s.length() == 0 || s.length() > 512) {
+        // Estado persistido acotado y validado entero; uno
+        // corrupto se descarta, no se muestra. Se lee tambien
+        // el formato anterior de 7 campos (sin motivos): la
+        // edad sale de la ultima actualizacion guardada.
+        if (s == null || s.length() == 0 || s.length() > 1024) {
             return f;
         }
         try {
             String[] p = s.split(";", -1);
-            if (p.length != 7) return f;
+            if (p.length != 7 && p.length != 11) return f;
             f.shownRegime = Integer.parseInt(p[0]);
             f.shownConfidence = Integer.parseInt(p[1]);
             f.lastChangeMs = Long.parseLong(p[2]);
@@ -214,6 +258,16 @@ public class ForecastStabilizer {
             f.shownIcon = Integer.parseInt(p[4]);
             f.shownPhrase = p[5];
             f.shownSub = p[6];
+            f.shownAtMs = p.length == 11
+                    ? Long.parseLong(p[7]) : f.lastUpdateMs;
+            if (p.length == 11) {
+                for (int i = 8; i < 11; i++) {
+                    if (p[i].length() > 100) {
+                        return new ForecastStabilizer();
+                    }
+                    if (p[i].length() > 0) f.shownReasons.add(p[i]);
+                }
+            }
             long now = System.currentTimeMillis();
             if (f.shownRegime <= 0
                     || f.shownRegime >= ForecastModel.REGIMES
@@ -221,9 +275,12 @@ public class ForecastStabilizer {
                     || f.shownConfidence > 100
                     || f.shownIcon < ForecastModel.ICON_UNKNOWN
                     || f.shownIcon > ForecastModel.ICON_FOG
+                    || f.shownPhrase.length() == 0
                     || f.lastChangeMs < 0 || f.lastUpdateMs < 0
+                    || f.shownAtMs < 0
                     || f.lastChangeMs > now + 86400000L
                     || f.lastUpdateMs > now + 86400000L
+                    || f.shownAtMs > now + 86400000L
                     || f.lastChangeMs > f.lastUpdateMs + 86400000L
                     || f.shownPhrase.length() > 80
                     || f.shownSub.length() > 120) {
