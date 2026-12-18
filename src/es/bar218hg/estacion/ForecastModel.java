@@ -134,6 +134,9 @@ public class ForecastModel {
         public double pImprove = Double.NaN, pFrost = Double.NaN;
         /** Para la histéresis: margen y prob. de la categoría. */
         public double scoreMargin = 0, probBest = 0;
+        /** v4.15: salida retenida (ultima valida), con su edad. */
+        public boolean held = false;
+        public long heldAgeMin = -1;
     }
 
     /** Punto de rocío Magnus (°C). NaN si faltan datos. */

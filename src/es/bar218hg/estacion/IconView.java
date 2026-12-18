@@ -19,7 +19,7 @@ public class IconView extends View {
     public static final int THERMOMETER = 1;
     public static final int DROPLET = 2;
     public static final int GAUGE = 3;
-    public static final int BATTERY = 4;    // usa batteryLevel / batteryLow
+    public static final int BATTERY = 4;    // usa batteryState
     public static final int SNOWFLAKE = 5;  // alerta de hielo
 
     /** Azul aciano, color protagonista de la app. */
@@ -38,8 +38,7 @@ public class IconView extends View {
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private int kind;
     private int forecastCode = -1;
-    private int batteryLevel = -1; // -1 desconocido, 0..100 porcentaje
-    private boolean batteryLow = false;
+    private int batteryState = UiTextLogic.BATTERY_UNKNOWN;
     private int sizeDp = 28;
 
     public IconView(Context ctx, int kind, int sizeDp) {
@@ -53,10 +52,9 @@ public class IconView extends View {
         invalidate();
     }
 
-    /** level: -1 desconocido (se dibuja llena si no hay aviso), 0..100. */
-    public void setBattery(int level, boolean low) {
-        batteryLevel = level;
-        batteryLow = low;
+    /** Estado UiTextLogic.BATTERY_*: desconocida, correcta o baja. */
+    public void setBatteryState(int state) {
+        batteryState = state;
         invalidate();
     }
 
@@ -303,20 +301,20 @@ public class IconView extends View {
         // el dibujo se centra)
         RectF body = new RectF(2, 28, 82, 72);
         paint.setStyle(Paint.Style.STROKE);
-        paint.setColor(batteryLow ? RED : INK);
+        paint.setColor(batteryState == UiTextLogic.BATTERY_LOW ? RED : INK);
         paint.setStrokeWidth(6);
         c.drawRoundRect(body, 8, 8, paint);
         // Borne
         paint.setStyle(Paint.Style.FILL);
         c.drawRect(86, 40, 96, 60, paint);
-        // Carga
-        // v4.6: bateria desconocida no inventa un 85 %: sin relleno
-        // y con «?»; baja conocida, relleno corto rojo con «!».
-        boolean unknown = batteryLevel < 0 && !batteryLow;
-        int level = batteryLevel >= 0 ? Math.min(100, batteryLevel)
-                : (batteryLow ? 12 : 0);
+        // Carga: sin porcentaje inventado. Correcta conocida
+        // (bit 0) verde llena sin «?»; desconocida sin relleno
+        // con «?»; baja relleno corto rojo con «!».
+        boolean unknown = batteryState == UiTextLogic.BATTERY_UNKNOWN;
+        boolean low = batteryState == UiTextLogic.BATTERY_LOW;
+        int level = low ? 12 : (unknown ? 0 : 100);
         float innerW = 72f * level / 100f;
-        paint.setColor(batteryLow ? RED : GREEN);
+        paint.setColor(low ? RED : GREEN);
         if (innerW > 2) {
             c.drawRoundRect(new RectF(7, 33, 7 + innerW, 67), 5, 5, paint);
         }
@@ -328,7 +326,7 @@ public class IconView extends View {
             c.drawText("?", 42, 68, paint);
             paint.setFakeBoldText(false);
         }
-        if (batteryLow) {
+        if (low) {
             // Aviso: signo de exclamacion
             paint.setColor(RED);
             paint.setTextSize(52);
