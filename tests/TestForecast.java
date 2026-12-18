@@ -619,6 +619,85 @@ public class TestForecast {
             check(stabNew.update(ForecastModel.predict(stIn, null),
                     now).source == ForecastModel.SOURCE_STATION,
                     "v4.10 sin previa: estacion tal cual");
+            // v4.15: flujo completo conexion->descarga->refrescos
+            // y reapertura horas despues. Si hubo una valida,
+            // ningun refresco pinta «datos insuficientes» ni
+            // motivos de insuficiente, y la edad es la de la
+            // valida guardada (170 min, el caso real).
+            {
+                ForecastStabilizer flow = new ForecastStabilizer();
+                ForecastModel.Output valid =
+                        ForecastModel.predict(base(), null);
+                ForecastModel.Output painted = flow.update(valid, now);
+                check(!painted.held && painted.regime == valid.regime,
+                        "v4.15 flujo: valida inicial pintada");
+                String savedFlow = flow.encode();
+                // Reabrir 2 h 50 despues, sin conectar: dato viejo
+                // -> UNKNOWN, icono estacion y equivalente.
+                ForecastStabilizer reopened =
+                        ForecastStabilizer.decode(savedFlow);
+                long later = now + 170 * 60000L;
+                ForecastModel.Input oldIn = base();
+                oldIn.extAgeMin = 170; oldIn.pressureAgeMin = 170;
+                ForecastModel.Output[] transients = {
+                    ForecastModel.predict(oldIn, null),
+                    ForecastModel.predict(stIn, null),
+                    new ForecastModel.Output(),
+                    null
+                };
+                boolean neverInsufficient = true;
+                boolean ageOk = true;
+                boolean reasonsOk = true;
+                for (int i = 0; i < transients.length; i++) {
+                    // Alterna update/forceUpdate como conexion y
+                    // fin de descarga con parcial guardado.
+                    ForecastModel.Output p = i % 2 == 0
+                            ? reopened.update(transients[i], later + i * 60000L)
+                            : reopened.forceUpdate(transients[i], later + i * 60000L);
+                    String all = p.phrase + "|" + p.subphrase
+                            + "|" + p.reasons;
+                    if (p.regime != valid.regime || !p.held
+                            || all.contains("insuficientes")
+                            || all.contains("Sin previsión fiable")
+                            || all.contains("Faltan presión")) {
+                        neverInsufficient = false;
+                    }
+                    if (p.heldAgeMin != 170 + i) ageOk = false;
+                    if (!p.reasons.equals(valid.reasons)) {
+                        reasonsOk = false;
+                    }
+                }
+                check(neverInsufficient,
+                        "v4.15 flujo: nunca insuficiente tras valida");
+                check(ageOk,
+                        "v4.15 flujo: edad retenida 170 min y subiendo");
+                check(reasonsOk,
+                        "v4.15 flujo: motivos de la valida persistidos");
+                // Ni dias despues caduca a insuficiente.
+                ForecastModel.Output daysLater = reopened.update(
+                        new ForecastModel.Output(),
+                        now + 3L * 1440 * 60000L);
+                check(daysLater.held
+                        && daysLater.regime == valid.regime
+                        && daysLater.heldAgeMin == 3L * 1440,
+                        "v4.15 sin caducidad: valida de hace 3 dias");
+                // Formato anterior (7 campos) tambien se retiene.
+                String legacy = valid.regime + ";" + valid.confidence
+                        + ";" + now + ";" + now + ";" + valid.icon
+                        + ";" + valid.phrase + ";" + valid.subphrase;
+                ForecastModel.Output legacyHeld =
+                        ForecastStabilizer.decode(legacy).update(
+                                new ForecastModel.Output(), later);
+                check(legacyHeld.held && legacyHeld.heldAgeMin == 170
+                        && legacyHeld.phrase.equals(valid.phrase),
+                        "v4.15 formato anterior retenido con edad");
+                // Y una valida nueva sustituye a la retenida.
+                ForecastModel.Output renewed = reopened.forceUpdate(
+                        ForecastModel.predict(jump, null),
+                        later + 10 * 60000L);
+                check(!renewed.held && renewed.regime != valid.regime,
+                        "v4.15 valida nueva sustituye a la retenida");
+            }
         }
 
         // ---- Auditoria seguridad v4.8 (B1/B2) ----

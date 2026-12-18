@@ -492,8 +492,8 @@ public class TestHistoryUi {
         // ---- Estadísticas del visor (v3.9) ----
         check(HistoryUi.viewerStatsRangeText("05/12/2026 23:34",
                         "13/12/2026 23:58")
-                        .equals("05/12/2026 23:34 —\n13/12/2026 23:58"),
-                "estadisticas: fechas completas en dos lineas");
+                        .equals("05/12/2026 23:34 — 13/12/2026 23:58"),
+                "v4.12 estadisticas: fechas completas en una linea");
         String interior = HistoryUi.viewerStatsSensorText("Interior",
                 true, 18.7, 23.0, 20.9, "°C", 179);
         check(interior.equals("Interior:\n  mín 18,7 · máx 23,0 "
@@ -565,9 +565,11 @@ public class TestHistoryUi {
         // Estrecha y muy estrecha: acorta más, nunca corta.
         HistoryUi.StatsFit fitNarrow = HistoryUi.fitViewerStats(
                 block, 180f * 2f, 2f, 2f, measurer);
-        check(fitNarrow.level == 3
-                        && statsFitOk(fitNarrow, 180f * 2f, 2f, measurer),
-                "ajuste: en 180 dp acorta a min/max con barra");
+        check(fitNarrow.level == 4
+                        && statsFitOk(fitNarrow, 180f * 2f, 2f, measurer)
+                        && fitNarrow.text.startsWith(
+                                "06/12/2026 09:36 — 14/12/2026 10:00\n"),
+                "v4.12 ajuste: en 180 dp el rango sigue en una linea");
         HistoryUi.StatsFit fitTiny = HistoryUi.fitViewerStats(
                 block, 140f * 2f, 2f, 2f, measurer);
         check(fitTiny.level == 4
@@ -808,18 +810,27 @@ public class TestHistoryUi {
                     && conf.contains("48\u00A0min")
                     && !conf.contains("85 %"),
                     "v4.11 confianza: numero y unidad inseparables");
-            check(UiTextLogic.sensorAgeLine(1000000L, 1000000L)
-                    .equals("Valores de ahora."),
-                    "v4.11 edad: ahora sin contradiccion");
-            check(UiTextLogic.sensorAgeLine(1, 1 + 10 * 60000L)
-                    .contains("10\u00A0min, no actuales"),
-                    "v4.11 edad: hace X min no actuales");
-            check(UiTextLogic.batteryLine(true, false)
-                    .contains("correcta")
-                    && UiTextLogic.batteryLine(true, true)
-                    .contains("baja")
-                    && UiTextLogic.batteryLine(false, false).isEmpty(),
-                    "v4.11 bateria en texto claro, sin interrogante");
+            // v4.17: la edad del sensor va una sola vez, arriba
+            // («· hace 3 h 16 min»); sin linea duplicada debajo.
+            check(UiTextLogic.ageText(196).equals("3 h 16 min"),
+                    "v4.17 edad arriba: 3 h 16 min una sola vez");
+            check(UiTextLogic.ageText(10).equals("10 min"),
+                    "v4.17 edad arriba: 10 min una sola vez");
+            float[] mm = UiTextLogic.decodeMinMax(
+                    UiTextLogic.encodeMinMax(7.4f, 10.9f, 64f, 75f));
+            check(mm[0] == 7.4f && mm[1] == 10.9f
+                    && mm[2] == 64f && mm[3] == 75f,
+                    "v4.17 min/max restaurados al reabrir");
+            float[] bad = UiTextLogic.decodeMinMax("99,1,200,-5");
+            check(Float.isNaN(bad[0]) && Float.isNaN(bad[2])
+                    && Float.isNaN(UiTextLogic.decodeMinMax(null)[0])
+                    && Float.isNaN(UiTextLogic.decodeMinMax(
+                            "basura")[1]),
+                    "v4.17 min/max corruptos no se inventan");
+            check(HistoryUi.viewerStatsRangeText(
+                            "06/12/2026 07:32", "18/12/2026 03:27")
+                    .equals("06/12/2026 07:32 — 18/12/2026 03:27"),
+                    "v4.12 rango de fechas en una sola linea");
             check(UiTextLogic.fittedSp(16, 10.5f, 200, 400) == 10.5f
                     && UiTextLogic.fittedSp(16, 10.5f, 400, 200) == 16f,
                     "v4.11 autoajuste acotado y legible");
@@ -829,7 +840,65 @@ public class TestHistoryUi {
                     && units.contains("6\u00A0h")
                     && units.contains("68\u00A0% HR"),
                     "v4.11 unidades inseparables en motivos");
+            // v4.15 edad de la ultima prevision, entera y legible
+            String heldConf = UiTextLogic.forecastConfidence(
+                    "alta", 85, 170, true, 170);
+            check(heldConf.equals("Confianza alta · 85\u00A0%\n"
+                            + "Previsión de hace "
+                            + "2\u00A0h 50\u00A0min"),
+                    "v4.15 de hace 2 h 50 min en su linea: " + heldConf);
+            // v4.16: la linea amarilla no envuelve ni tapa el
+            // subtitulo; corta y con el caso visto en el movil.
+            check(UiTextLogic.forecastConfidence(
+                            "alta", 77, 90, true, 90)
+                            .equals("Confianza alta · 77\u00A0%\n"
+                                    + "Previsión de hace "
+                                    + "1\u00A0h 30\u00A0min")
+                    && heldConf.split("\n")[1].length() <= 30,
+                    "v4.16 linea amarilla corta en una linea");
+            check(UiTextLogic.ageText(48).equals("48 min")
+                    && UiTextLogic.ageText(120).equals("2 h")
+                    && UiTextLogic.ageText(1500).equals("1 d 1 h")
+                    && UiTextLogic.forecastConfidence(
+                            "media", 60, 5, true, 0)
+                            .contains("Previsión de hace 1\u00A0min"),
+                    "v4.15 edades legibles sin truncar");
+            check(UiTextLogic.confidence("alta", 85, 170)
+                            .contains("Datos de hace 2\u00A0h 50\u00A0min"),
+                    "v4.15 datos viejos tambien en h y min");
         }
+
+        // ---- v4.13 icono bateria: tres estados ----
+        check(UiTextLogic.batteryState(false, false)
+                        == UiTextLogic.BATTERY_UNKNOWN
+                    && UiTextLogic.batteryState(false, true)
+                        == UiTextLogic.BATTERY_UNKNOWN,
+                "v4.13 bateria sin trama reciente: desconocida «?»");
+        check(UiTextLogic.batteryState(true, false)
+                        == UiTextLogic.BATTERY_OK,
+                "v4.13 bateria bit 0: correcta verde sin «?»");
+        check(UiTextLogic.batteryState(true, true)
+                        == UiTextLogic.BATTERY_LOW,
+                "v4.13 bateria bit 1: baja roja con «!»");
+
+        // ---- v4.14 bateria persistida sin caducidad ----
+        int[] saved = UiTextLogic.decodeBattery(
+                UiTextLogic.encodeBattery(0x3FF, 0x002));
+        check(saved[0] == 0x3FF && saved[1] == 0x002
+                    && UiTextLogic.batteryState(
+                            (saved[0] & 1) != 0,
+                            (saved[1] & 1) != 0)
+                        == UiTextLogic.BATTERY_OK
+                    && UiTextLogic.batteryState(
+                            (saved[0] & 2) != 0,
+                            (saved[1] & 2) != 0)
+                        == UiTextLogic.BATTERY_LOW,
+                "v4.14 ultimo estado guardado se recupera tal cual");
+        check(UiTextLogic.decodeBattery(null)[0] == 0
+                    && UiTextLogic.decodeBattery("basura")[0] == 0
+                    && UiTextLogic.decodeBattery("1024:0")[0] == 0
+                    && UiTextLogic.decodeBattery("1:2")[0] == 0,
+                "v4.14 sin dato o corrupto: desconocida «?», no inventa");
 
         System.out.println("TestHistoryUi: " + checks
                 + " comprobaciones en verde");
@@ -843,7 +912,7 @@ public class TestHistoryUi {
         float usable = availablePx * 0.985f - density;
         String[] lines = fit.text.split("\n", -1);
         for (int i = 0; i < lines.length; i++) {
-            boolean mustFit = i < 2 || lines[i].startsWith(" ");
+            boolean mustFit = i == 0 || lines[i].startsWith(" ");
             if (mustFit
                     && measurer.measure(lines[i], fit.textPx) > usable) {
                 return false;
