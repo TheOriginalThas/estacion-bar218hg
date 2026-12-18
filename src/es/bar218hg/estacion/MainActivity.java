@@ -157,7 +157,9 @@ public class MainActivity extends Activity implements BleManager.Listener {
             new StationState.Slot[12];
     private final boolean[] lastRegistered = new boolean[12];
     private final boolean[] lastBatteryLow = new boolean[12];
+    private final boolean[] lastBatteryKnown = new boolean[12];
     private long lastDeviceInfoAt = 0;
+    private final String[] lastMinMaxSaved = new String[12];
     private String lastShownStation = null;
     private PressureSparkView pressureSpark;
     private TextView historyInfo;
@@ -1499,6 +1501,19 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         confLp.setMargins(0, dp(4), 0, 0);
         forecastConfidence.setLayoutParams(confLp);
+        // v4.16: si el ancho real llega despues del primer
+        // ajuste (o cambia), reajustar: la linea amarilla no
+        // debe envolver ni tapar el subtitulo.
+        forecastConfidence.addOnLayoutChangeListener(
+                new View.OnLayoutChangeListener() {
+            public void onLayoutChange(View v, int l, int t,
+                    int right, int b, int ol, int ot,
+                    int oright, int ob) {
+                if (right - l != oright - ol && right > l) {
+                    fitForecastLine(forecastConfidence, 16f, 10f);
+                }
+            }
+        });
         forecastTexts.addView(forecastConfidence);
         forecastCard.addView(forecastTexts);
         head.addView(forecastCard);
@@ -6835,7 +6850,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
                     prefString(getSharedPreferences(PREFS,
                             MODE_PRIVATE),
                             "prevision_estable_" + station,
-                            null, 512));
+                            null, 1024));
             getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                     .remove("prevision_estable").apply();
         }
@@ -6851,8 +6866,9 @@ public class MainActivity extends Activity implements BleManager.Listener {
         forecastPhrase.setText(UiTextLogic.keepUnitsTogether(out.phrase));
         forecastSub.setText(UiTextLogic.keepUnitsTogether(out.subphrase));
         long ageMin = Math.max(in.extAgeMin, in.pressureAgeMin);
-        forecastConfidence.setText(UiTextLogic.confidence(
-                out.confidenceLabel, out.confidence, ageMin));
+        forecastConfidence.setText(UiTextLogic.forecastConfidence(
+                out.confidenceLabel, out.confidence, ageMin,
+                out.held, out.heldAgeMin));
         // Hielo solo con Exterior reciente de verdad (v4.6).
         StationState.Slot extSlot = state.slots[exteriorChannel()];
         boolean extRecent = ble.isConnected()
@@ -6925,7 +6941,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
     private void fitForecastCardText() {
         fitForecastLine(forecastPhrase, 22f, 13f);
         fitForecastLine(forecastSub, 18f, 12f);
-        fitForecastLine(forecastConfidence, 16f, 10.5f);
+        fitForecastLine(forecastConfidence, 16f, 10f);
         for (TextView reason : forecastReasons) {
             fitForecastLine(reason, 14f, 10.5f);
         }
@@ -6949,8 +6965,10 @@ public class MainActivity extends Activity implements BleManager.Listener {
         int available = tv.getWidth() - tv.getPaddingLeft()
                 - tv.getPaddingRight();
         if (available <= 0) {
-            if (attempt >= 3) return;
-            tv.post(new Runnable() {
+            // v4.16: no rendirse a los 3 posts; esperar a que
+            // el maquetado de ancho real (hasta ~1 s).
+            if (attempt >= 60) return;
+            tv.postOnAnimation(new Runnable() {
                 public void run() {
                     fitForecastLine(tv, baseSp, minSp, attempt + 1);
                 }
@@ -6962,14 +6980,22 @@ public class MainActivity extends Activity implements BleManager.Listener {
         android.graphics.Paint paint =
                 new android.graphics.Paint(tv.getPaint());
         paint.setTextSize(basePx);
-        float width = paint.measureText(tv.getText().toString());
+        // v4.15: medir por linea (la confianza lleva dos: el
+        // porcentaje y «Ultima prevision de hace X»); medir el
+        // bloque entero encogia la letra sin necesidad.
+        float width = 0;
+        for (String line : tv.getText().toString().split("\n", -1)) {
+            width = Math.max(width, paint.measureText(line));
+        }
         float px = basePx;
         if (width > available) {
+            // Margen de seguridad: que no envuelva por un pelo.
             px = Math.max(minSp * scaled,
-                    basePx * available / width);
+                    basePx * (available - dp(2)) / width);
         }
         if (Math.abs(tv.getTextSize() - px) > 0.5f) {
             tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, px);
+            tv.requestLayout();
         }
     }
 
@@ -6982,6 +7008,79 @@ public class MainActivity extends Activity implements BleManager.Listener {
         return c;
     }
 
+
+    /** Clave de bateria persistida, por estacion (sin direccion). */
+    private static String batteryPrefKey(String station) {
+        String safe = station == null ? "" : station.replaceAll(
+                "[^A-Za-z0-9_-]", "_");
+        if (safe.length() > 40) safe = safe.substring(0, 40);
+        return "bateria_sensor_" + safe;
+    }
+
+    /** Recupera el ultimo estado conocido al abrir/cambiar. */
+    private void loadPersistedBattery(String station) {
+        String saved = prefString(
+                getSharedPreferences(PREFS, MODE_PRIVATE),
+                batteryPrefKey(station), null, 32);
+        int[] masks = UiTextLogic.decodeBattery(saved);
+        for (int i = 1; i <= 10; i++) {
+            lastBatteryKnown[i] = (masks[0] & (1 << (i - 1))) != 0;
+            lastBatteryLow[i] = (masks[1] & (1 << (i - 1))) != 0;
+        }
+    }
+
+    /** Guarda el estado recien recibido para la proxima apertura. */
+    private void persistBattery(String station) {
+        int known = 0;
+        int low = 0;
+        for (int i = 1; i <= 10; i++) {
+            if (lastBatteryKnown[i]) known |= 1 << (i - 1);
+            if (lastBatteryKnown[i] && lastBatteryLow[i]) {
+                low |= 1 << (i - 1);
+            }
+        }
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString(batteryPrefKey(station),
+                        UiTextLogic.encodeBattery(known, low))
+                .apply();
+    }
+
+    /** Clave de min/max persistidos, por estacion y canal. */
+    private static String minMaxPrefKey(String station, int ch) {
+        String safe = station == null ? "" : station.replaceAll(
+                "[^A-Za-z0-9_-]", "_");
+        if (safe.length() > 40) safe = safe.substring(0, 40);
+        return "minmax_sensor_" + safe + "_" + ch;
+    }
+
+    /** Restaura los ultimos min/max conocidos en la siembra. */
+    private void loadPersistedMinMax(String station, int ch,
+                                     StationState.Slot c) {
+        String saved = prefString(
+                getSharedPreferences(PREFS, MODE_PRIVATE),
+                minMaxPrefKey(station, ch), null, 64);
+        float[] mm = UiTextLogic.decodeMinMax(saved);
+        c.tMin = mm[0]; c.tMax = mm[1];
+        c.hMin = mm[2]; c.hMax = mm[3];
+        lastMinMaxSaved[ch] = saved;
+    }
+
+    /** Guarda los min/max recien recibidos, solo si cambian. */
+    private void persistMinMax(String station, int ch,
+                               StationState.Slot s) {
+        if (Float.isNaN(s.tMin) && Float.isNaN(s.tMax)
+                && Float.isNaN(s.hMin) && Float.isNaN(s.hMax)) {
+            return;
+        }
+        String enc = UiTextLogic.encodeMinMax(
+                s.tMin, s.tMax, s.hMin, s.hMax);
+        if (enc.equals(lastMinMaxSaved[ch])) return;
+        lastMinMaxSaved[ch] = enc;
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString(minMaxPrefKey(station, ch), enc)
+                .apply();
+    }
+
     /** Siembra el ultimo valor desde el archivo (arranque en frio). */
     private void seedLastShownFromArchive() {
         String station = archive.currentStation();
@@ -6990,7 +7089,10 @@ public class MainActivity extends Activity implements BleManager.Listener {
             java.util.Arrays.fill(lastShown, null);
             java.util.Arrays.fill(lastRegistered, false);
             java.util.Arrays.fill(lastBatteryLow, false);
+            java.util.Arrays.fill(lastBatteryKnown, false);
             lastDeviceInfoAt = 0;
+            java.util.Arrays.fill(lastMinMaxSaved, null);
+            loadPersistedBattery(station);
         }
         for (int i = 0; i < lastShown.length; i++) {
             if (lastShown[i] != null && lastShown[i].hasData()) continue;
@@ -7004,6 +7106,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
             c.hum = ser.b[at] == Archive.NO_HUM
                     ? Float.NaN : ser.b[at];
             c.updatedAt = ser.tMin[at] * 60000L;
+            loadPersistedMinMax(station, i, c);
             if (c.hasData()) {
                 lastShown[i] = c;
                 lastRegistered[i] = true;
@@ -7043,18 +7146,24 @@ public class MainActivity extends Activity implements BleManager.Listener {
         pressureSpark.setData(sparkT, sparkV, sparkN);
 
         seedLastShownFromArchive();
-        if (state.deviceInfoAt > 0) {
+        if (state.deviceInfoAt > 0
+                && state.deviceInfoAt != lastDeviceInfoAt) {
             lastDeviceInfoAt = state.deviceInfoAt;
             for (int i = 1; i <= 10; i++) {
                 if (state.sensorRegistered(i)) lastRegistered[i] = true;
+                lastBatteryKnown[i] = true;
                 lastBatteryLow[i] = state.sensorBatteryLow(i);
             }
+            persistBattery(archive.currentStation());
         }
         liveBox.removeAllViews();
         boolean any = false;
         for (int i = 0; i < state.slots.length; i++) {
             StationState.Slot live = state.slots[i];
-            if (live.hasData()) lastShown[i] = copySlot(live);
+            if (live.hasData()) {
+                lastShown[i] = copySlot(live);
+                persistMinMax(archive.currentStation(), i, live);
+            }
             StationState.Slot s = live.hasData() ? live : lastShown[i];
             boolean registered = i == 0 || state.sensorRegistered(i)
                     || lastRegistered[i];
@@ -7098,16 +7207,44 @@ public class MainActivity extends Activity implements BleManager.Listener {
                     && nowMs - s.updatedAt >= 60000L) {
                 // Corto a proposito: con el texto largo el
                 // nombre del sensor se partia en dos lineas.
-                // El detalle va en la linea de valores.
                 TextView age = text("· " + ageText(s.updatedAt),
                         13, true);
                 age.setSingleLine(true);
                 age.setTextColor(Color.rgb(255, 183, 77));
                 head.addView(age);
             }
-            // v4.11: sin icono «?» de bateria en la cabecera; la
-            // estacion solo da bit de baja, no porcentaje, y va
-            // en texto claro en el detalle de la tarjeta.
+            // Icono de bateria en la cabecera: tres estados.
+            // v4.14: el ultimo estado conocido no caduca a los
+            // 30 min; aguanta (tambien entre aperturas) hasta
+            // conectar de nuevo. «?» solo si nunca se supo.
+            // Bit 0 verde lleno; bit 1 rojo con aviso. La
+            // estacion solo da bit de baja, no porcentaje.
+            boolean batteryKnown = i >= 1 && i <= 10
+                    && lastBatteryKnown[i];
+            if (i >= 1 && i <= 10 && registered) {
+                IconView batt = new IconView(this,
+                        IconView.BATTERY, 24);
+                batt.setBatteryState(UiTextLogic.batteryState(
+                        batteryKnown, lastBatteryLow[i]));
+                LinearLayout.LayoutParams blp =
+                        new LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT);
+                blp.setMargins(dp(8), 0, 0, 0);
+                batt.setLayoutParams(blp);
+                head.addView(batt);
+                if (batteryKnown && lastBatteryLow[i]) {
+                    TextView low = text("¡Batería baja!", 14, true);
+                    low.setTextColor(Color.rgb(229, 57, 53));
+                    low.setSingleLine(true);
+                    low.setEllipsize(null);
+                    low.setAutoSizeTextTypeUniformWithConfiguration(
+                            10, 14, 1,
+                            android.util.TypedValue.COMPLEX_UNIT_SP);
+                    low.setPadding(dp(6), 0, 0, 0);
+                    head.addView(low);
+                }
+            }
             card.addView(head);
             LinearLayout values = row();
             values.setGravity(Gravity.CENTER_VERTICAL);
@@ -7123,20 +7260,9 @@ public class MainActivity extends Activity implements BleManager.Listener {
             humRow.setLayoutParams(hlp);
             values.addView(humRow);
             card.addView(values);
+            // v4.17: la edad va solo arriba («· hace X»); sin
+            // linea duplicada «Valores de hace X, no actuales».
             StringBuilder extra = new StringBuilder();
-            if (s.hasData()) {
-                extra.append(UiTextLogic.sensorAgeLine(
-                        s.updatedAt, nowMs));
-            }
-            boolean battKnown = i >= 1 && i <= 10 && registered
-                    && lastDeviceInfoAt > 0
-                    && nowMs - lastDeviceInfoAt <= 30 * 60000L;
-            String battLine = UiTextLogic.batteryLine(
-                    battKnown, lastBatteryLow[i]);
-            if (battLine.length() > 0) {
-                if (extra.length() > 0) extra.append("\n");
-                extra.append(battLine);
-            }
             if (!Float.isNaN(s.tMin) || !Float.isNaN(s.tMax)) {
                 if (extra.length() > 0) extra.append("\n");
                 extra.append("Temp mín/máx: ").append(fmt(s.tMin, "°C"))

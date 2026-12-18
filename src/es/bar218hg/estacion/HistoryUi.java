@@ -832,9 +832,10 @@ public class HistoryUi {
     // maquetado, se encoge la letra y, si ni al mínimo legible
     // cabe, se acorta el formato por niveles sin perder datos.
 
-    /** Rango visible en dos líneas: fechas completas, sin cortar. */
+    /** Rango visible en una línea: fechas completas, sin cortar;
+     *  fitViewerStats encoge la letra hasta que quepa entera. */
     public static String viewerStatsRangeText(String start, String end) {
-        return start + " —\n" + end;
+        return start + " — " + end;
     }
 
     /**
@@ -926,10 +927,11 @@ public class HistoryUi {
                                          TextMeasurer measurer) {
         String[] lines = text.split("\n", -1);
         for (int i = 0; i < lines.length; i++) {
-            // Deben caber en una línea las fechas (dos primeras)
-            // y los datos (sangrados). El nombre del sensor puede
-            // envolver entre palabras si es larguísimo; no manda.
-            boolean mustFit = i < 2 || lines[i].startsWith(" ");
+            // Deben caber en una línea el rango de fechas
+            // (primera línea, v4.12) y los datos (sangrados). El
+            // nombre del sensor puede envolver entre palabras si
+            // es larguísimo; no manda.
+            boolean mustFit = i == 0 || lines[i].startsWith(" ");
             if (mustFit && measurer.measure(lines[i], textPx) > usablePx) {
                 return false;
             }
@@ -969,9 +971,11 @@ public class HistoryUi {
             }
         }
         // Último recurso (pantalla estrechísima o letra enorme):
-        // formato más corto encogiendo hasta 8,5 dp reales.
+        // formato más corto encogiendo hasta 8,5 dp reales y, si
+        // ni así cabe el rango en una línea (v4.12), seguir
+        // encogiendo antes que partirlo o truncarlo.
         String text = statsTextAtLevel(raw, 4);
-        float floor = 8.5f * density;
+        float floor = 5f * density;
         for (float px = 10f * scaledDensity; px >= floor - 0.01f;
              px -= step) {
             if (statsLinesFit(text, usable, px, measurer)) {
