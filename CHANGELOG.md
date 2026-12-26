@@ -8,6 +8,53 @@ All notable changes to this project are documented in this file. The
 format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [4.20] - 2026-12-26
+
+### Corregido / Fixed
+
+- La banda roja de descarga de histórico queda centrada y
+  con barra de progreso: «● Bajando histórico · Exterior
+  (2 de 3)», barra que se llena con las horas recibidas de
+  la serie en curso y debajo, en letra menor, «quedan 92 de
+  168». El título «Estación BAR218HG» también va centrado.
+  / The red history-download band is now centred with a
+  progress bar: "● Bajando histórico · Exterior (2 de 3)",
+  a bar that fills with the hours received of the current
+  series and, below it in smaller type, "quedan 92 de 168".
+  The "Estación BAR218HG" title is centred too.
+
+## [4.19] - 2026-12-26
+
+### Corregido / Fixed
+
+- El aviso rojo de descarga de histórico va ahora en dos
+  líneas con sentido («Bajando histórico de Exterior (2 de 3)»
+  y debajo «quedan 168 de 168»), sin partir ninguna unidad.
+  Y minimizar la app ya no corta la descarga: un servicio en
+  primer plano la sostiene hasta que termina, y entonces se
+  para y la desconexión automática sigue como siempre. / The
+  red history-download notice now uses two meaningful lines
+  ("Bajando histórico de Exterior (2 de 3)" with "quedan 168
+  de 168" below), never splitting a unit. And minimising the
+  app no longer cuts the download short: a foreground service
+  holds it until it finishes, then stops and the usual
+  auto-disconnect carries on.
+
+## [4.18] - 2026-12-18
+
+### Añadido / Added
+
+- Icono de batería de la unidad principal en la tarjeta
+  Interior, con el mismo criterio que los sensores: verde
+  lleno si está correcta, rojo con «!» si está baja y «?»
+  solo si nunca se supo. El último estado conocido se
+  conserva entre aperturas hasta conectar de nuevo. / Base
+  unit battery icon on the Interior card, with the same
+  criterion as the sensors: full green when OK, red with
+  "!" when low and "?" only if it was never known. The last
+  known state is kept across reopenings until the next
+  connection.
+
 ## [4.17] - 2026-12-18
 
 ### Corregido / Fixed
