@@ -71,10 +71,16 @@ public final class UiTextLogic {
 
     /** Mascara de canales 1-10 cuyo bit de bateria se conoce. */
     public static final int BATTERY_CHANNELS_MASK = 0x3FF;
+    // v4.18: bit 10 = bateria de la base (tarjeta Interior),
+    // mismo criterio que los sensores. Las mascaras guardadas
+    // por versiones anteriores se siguen leyendo igual.
+    public static final int BATTERY_BASE_BIT = 1 << 10;
+    public static final int BATTERY_ALL_MASK =
+            BATTERY_CHANNELS_MASK | BATTERY_BASE_BIT;
 
     /** Codifica conocido/baja para persistir entre aperturas. */
     public static String encodeBattery(int knownMask, int lowMask) {
-        knownMask &= BATTERY_CHANNELS_MASK;
+        knownMask &= BATTERY_ALL_MASK;
         lowMask &= knownMask;
         return knownMask + ":" + lowMask;
     }
@@ -89,7 +95,7 @@ public final class UiTextLogic {
             int known = Integer.parseInt(s.substring(0, colon));
             int low = Integer.parseInt(s.substring(colon + 1));
             if (known < 0 || low < 0
-                    || (known & ~BATTERY_CHANNELS_MASK) != 0
+                    || (known & ~BATTERY_ALL_MASK) != 0
                     || (low & ~known) != 0) return out;
             out[0] = known;
             out[1] = low;

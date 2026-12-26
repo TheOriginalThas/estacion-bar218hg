@@ -90,4 +90,40 @@ public final class HistoryDownloadLogic {
         }
         return s;
     }
+
+    /**
+     * v4.19: minimizar la app con una descarga en curso no la
+     * corta. La cola (o el canal en curso) manda sobre el ahorro
+     * de batería al salir: se mantiene la conexión y un servicio
+     * en primer plano sostiene el proceso hasta que la cola
+     * termina o se cancela; entonces el servicio se para y la
+     * desconexión automática de siempre sigue su curso.
+     */
+    public static boolean downloadInProgress(boolean queueActive,
+                                             boolean historyActive) {
+        return queueActive || historyActive;
+    }
+
+    /** El servicio en primer plano vive solo durante la descarga. */
+    public static boolean downloadServiceShouldRun(
+            boolean queueActive, boolean historyActive) {
+        return downloadInProgress(queueActive, historyActive);
+    }
+
+    /**
+     * ¿Al pasar a segundo plano (onStop) toca soltar la estación
+     * por ahorro de batería? Nunca con descarga en curso, ni con
+     * actividad externa (selector de ficheros/permisos), ni al
+     * girar, ni en modo «Mantener conectado», ni sin conexión.
+     */
+    public static boolean disconnectOnStop(
+            boolean externalActivity, boolean changingConfigurations,
+            boolean keepConnectedMode, boolean connectedOrWanted,
+            boolean queueActive, boolean historyActive) {
+        if (externalActivity || changingConfigurations
+                || keepConnectedMode || !connectedOrWanted) {
+            return false;
+        }
+        return !downloadInProgress(queueActive, historyActive);
+    }
 }

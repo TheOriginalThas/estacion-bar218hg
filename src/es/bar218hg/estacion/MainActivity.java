@@ -12,6 +12,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -79,7 +80,10 @@ public class MainActivity extends Activity implements BleManager.Listener {
     private TextView statusView;
     // v3.8: aviso rojo en la parte superior mientras baja el
     // histórico, con lo que queda por bajar.
-    private TextView downloadBannerView;
+    private LinearLayout downloadBannerView;
+    private TextView downloadBannerTitle;
+    private ProgressBar downloadBannerProgress;
+    private TextView downloadBannerDetail;
     private LinearLayout devicesBox;
     private IconView forecastIcon;
     private TextView forecastPhrase;
@@ -381,6 +385,9 @@ public class MainActivity extends Activity implements BleManager.Listener {
     private final java.util.ArrayDeque<Integer> downloadQueue =
             new java.util.ArrayDeque<Integer>();
     private boolean queueActive = false;
+    // v4.19: servicio en primer plano mientras baja el
+    // histórico, para que minimizar no corte la descarga.
+    private boolean downloadServiceRunning = false;
     private boolean queueIsAuto = false;
     private int queueTotal = 0;
     private int queueIndex = 0; // canal en curso, 1..queueTotal
@@ -1272,6 +1279,11 @@ public class MainActivity extends Activity implements BleManager.Listener {
 
         TextView title = text("Estación BAR218HG", 25, true);
         title.setTextColor(IconView.CORNFLOWER);
+        // v4.20: título centrado, a petición del usuario.
+        title.setGravity(Gravity.CENTER);
+        title.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(title);
         statusView = text("Sin conectar", 14, false);
         statusView.setTextColor(MUTED);
@@ -1284,20 +1296,56 @@ public class MainActivity extends Activity implements BleManager.Listener {
         // estado y las pestañas, para que no tape título ni
         // pestañas. Rojo bien visible, con lo que queda por bajar;
         // oculto en cuanto termina o se interrumpe la descarga.
-        downloadBannerView = text("", 15, true);
-        downloadBannerView.setTextColor(Color.rgb(255, 92, 92));
+        // v4.20 (propuesta C): título centrado, barra de
+        // progreso roja y detalle centrado en letra menor.
+        downloadBannerView = new LinearLayout(this);
+        downloadBannerView.setOrientation(LinearLayout.VERTICAL);
         downloadBannerView.setBackground(rounded(
                 Color.argb(46, 229, 57, 53),
                 Color.argb(160, 229, 57, 53), 12));
-        downloadBannerView.setPadding(dp(12), dp(8), dp(12), dp(8));
-        // Sin límite de líneas: que nunca quede cortado, aunque el
-        // nombre del sensor sea largo.
+        downloadBannerView.setPadding(dp(12), dp(10), dp(12), dp(10));
         LinearLayout.LayoutParams dbLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         dbLp.setMargins(0, dp(2), 0, dp(8));
         downloadBannerView.setLayoutParams(dbLp);
         downloadBannerView.setVisibility(View.GONE);
+        int bannerRed = Color.rgb(255, 92, 92);
+        downloadBannerTitle = text("", 14, true);
+        downloadBannerTitle.setTextColor(bannerRed);
+        downloadBannerTitle.setGravity(Gravity.CENTER);
+        // Sin límite de líneas ni elipsis: un nombre de sensor
+        // largo envuelve centrado, nunca queda cortado.
+        downloadBannerTitle.setLayoutParams(
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT));
+        downloadBannerView.addView(downloadBannerTitle);
+        downloadBannerProgress = new ProgressBar(this, null,
+                android.R.attr.progressBarStyleHorizontal);
+        downloadBannerProgress.setMax(1000);
+        downloadBannerProgress.setProgress(0);
+        downloadBannerProgress.setProgressTintList(
+                ColorStateList.valueOf(bannerRed));
+        downloadBannerProgress.setProgressBackgroundTintList(
+                ColorStateList.valueOf(
+                        Color.argb(90, 229, 57, 53)));
+        LinearLayout.LayoutParams dbpLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(8));
+        dbpLp.setMargins(dp(6), dp(8), dp(6), dp(8));
+        downloadBannerProgress.setLayoutParams(dbpLp);
+        downloadBannerView.addView(downloadBannerProgress);
+        downloadBannerDetail = text("", 13, true);
+        downloadBannerDetail.setTextColor(bannerRed);
+        downloadBannerDetail.setGravity(Gravity.CENTER);
+        downloadBannerDetail.setSingleLine(true);
+        downloadBannerDetail.setEllipsize(null);
+        downloadBannerDetail.setLayoutParams(
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT));
+        downloadBannerView.addView(downloadBannerDetail);
         root.addView(downloadBannerView);
 
         // v2.7: arriba solo titulo, estado y pestanas. Buscar /
@@ -1849,7 +1897,9 @@ public class MainActivity extends Activity implements BleManager.Listener {
              "Conexión permanente con reconexión automática mientras la "
              + "app siga viva. Ojo: si Android cierra la app en segundo "
              + "plano, la conexión se pierde y no se recupera hasta que "
-             + "la vuelvas a abrir; no hay servicio en segundo plano. "
+             + "la vuelvas a abrir; el único servicio en segundo "
+             + "plano es el de la descarga de histórico mientras "
+             + "dura. "
              + "Ves los datos en vivo siempre que la app esté abierta, "
              + "pero es el "
              + "que más batería gasta de la estación. El archivo sigue "
@@ -1880,7 +1930,9 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 + "segundo plano: exigiría un servicio o trabajo en segundo "
                 + "plano permanente, Android limita el escaneo Bluetooth en "
                 + "segundo plano y rompería el modelo de permisos de la app "
-                + "(solo Bluetooth, sin servicios). Con el histórico de 7 "
+                + "(solo Bluetooth; el único servicio es el de la "
+                + "descarga de histórico mientras dura). Con el "
+                + "histórico de 7 "
                 + "días no hace falta. La app nunca usa wakelocks ni mantiene "
                 + "la pantalla encendida, y el escaneo se detiene en cuanto "
                 + "conecta."));
@@ -2430,18 +2482,78 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 + " Pulsa el botón solo si quieres forzarlo ahora.";
     }
 
-    /** Muestra el aviso rojo superior de descarga (v3.8). */
+    /**
+     * Aviso rojo superior sin progreso (reconectar, esperar,
+     * reintentar): solo el mensaje, centrado (v4.20).
+     */
     private void showDownloadBanner(String msg) {
         if (downloadBannerView == null) return;
-        downloadBannerView.setText(msg);
+        downloadBannerTitle.setText(msg);
+        downloadBannerProgress.setVisibility(View.GONE);
+        downloadBannerDetail.setVisibility(View.GONE);
         downloadBannerView.setVisibility(View.VISIBLE);
+    }
+
+    /**
+     * Banda roja de descarga v4.20: título centrado, barra con
+     * el avance real de la serie en curso y detalle centrado.
+     * Sin detalle (entre canales) la barra va llena.
+     */
+    private void showDownloadBanner(String title, String detail,
+                                    int permille) {
+        if (downloadBannerView == null) return;
+        downloadBannerTitle.setText(title);
+        downloadBannerProgress.setProgress(
+                Math.max(0, Math.min(1000, permille)));
+        downloadBannerProgress.setVisibility(View.VISIBLE);
+        if (detail == null || detail.isEmpty()) {
+            downloadBannerDetail.setVisibility(View.GONE);
+        } else {
+            downloadBannerDetail.setText(detail);
+            downloadBannerDetail.setVisibility(View.VISIBLE);
+        }
+        downloadBannerView.setVisibility(View.VISIBLE);
+    }
+
+    /**
+     * v4.19: arranca el servicio en primer plano de la descarga.
+     * Si Android lo rechaza, se anota y la descarga sigue igual
+     * en primer plano; nunca falla por el servicio.
+     */
+    private void startDownloadService() {
+        if (downloadServiceRunning) return;
+        try {
+            Intent intent = new Intent(this, DownloadService.class);
+            if (Build.VERSION.SDK_INT >= 26) {
+                startForegroundService(intent);
+            } else {
+                startService(intent);
+            }
+            downloadServiceRunning = true;
+        } catch (Exception e) {
+            onLog("No se pudo iniciar el servicio de descarga ("
+                    + e.getClass().getSimpleName()
+                    + "); la descarga sigue en primer plano");
+        }
+    }
+
+    /** Al terminar o cancelarse la cola, el servicio se para. */
+    private void stopDownloadService() {
+        if (!downloadServiceRunning) return;
+        downloadServiceRunning = false;
+        try {
+            stopService(new Intent(this, DownloadService.class));
+        } catch (Exception ignored) {
+        }
     }
 
     /** Al terminar o interrumpirse, el aviso desaparece. */
     private void hideDownloadBanner() {
         if (downloadBannerView == null) return;
         downloadBannerView.setVisibility(View.GONE);
-        downloadBannerView.setText("");
+        downloadBannerTitle.setText("");
+        downloadBannerDetail.setText("");
+        downloadBannerProgress.setProgress(0);
     }
 
     private void setHistoryStatus(String msg, boolean error) {
@@ -4285,6 +4397,8 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 + " del historico: " + queueTotal + " canal(es)");
         refreshHistoryChips();
         refreshBatteryBanner();
+        // v4.19: desde aquí, minimizar no corta la descarga.
+        startDownloadService();
         nextInQueue();
     }
 
@@ -4347,9 +4461,12 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 channelName(historyChannel), queueIndex, queueTotal,
                 receivedHours, phase, queueIsAuto), false);
         // Aviso rojo superior con lo que queda por bajar (v3.8).
-        showDownloadBanner(HistoryUi.downloadBannerText(
-                channelName(historyChannel), queueIndex, queueTotal,
-                receivedHours, phase));
+        showDownloadBanner(
+                HistoryUi.downloadBannerTitle(
+                        channelName(historyChannel), queueIndex,
+                        queueTotal, phase),
+                HistoryUi.downloadBannerDetail(receivedHours, phase),
+                HistoryUi.downloadProgressPermille(receivedHours));
         refreshHistoryChips();
         refreshBatteryBanner();
     }
@@ -4369,7 +4486,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
         historyDraining = true;
         // Sigue bajando: el aviso rojo cuenta los canales que quedan.
         showDownloadBanner(HistoryUi.downloadDrainText(
-                downloadQueue.size()));
+                downloadQueue.size()), "", 1000);
         historyDrainDeadline = System.currentTimeMillis() + 6000;
         handler.removeCallbacks(historyDrainEnd);
         handler.postDelayed(historyDrainEnd, 2000);
@@ -4409,6 +4526,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
         queueActive = false;
         downloadQueue.clear();
         hideDownloadBanner();
+        stopDownloadService();
         ble.requestRssi();
         String names = HistoryUi.joinNames(queueNames);
         String failed = HistoryUi.joinNames(queueFailed);
@@ -4557,6 +4675,7 @@ public class MainActivity extends Activity implements BleManager.Listener {
         autoSyncActive = false;
         downloadQueue.clear();
         hideDownloadBanner();
+        stopDownloadService();
         historyActive = false;
         handler.removeCallbacks(historyTimeout);
         handler.removeCallbacks(historyIdle);
@@ -6070,6 +6189,13 @@ public class MainActivity extends Activity implements BleManager.Listener {
         refreshModeButtons();
         refreshButtons();
         refreshLastDownload();
+        // v4.19: al volver con la descarga aún en curso (siguió
+        // en segundo plano), la pantalla refleja el estado real.
+        if (HistoryDownloadLogic.downloadInProgress(
+                queueActive, historyActive)) {
+            refreshLive();
+            refreshHistoryChips();
+        }
         if (iceAlertOn) startIceBlink();
     }
 
@@ -6079,10 +6205,23 @@ public class MainActivity extends Activity implements BleManager.Listener {
         if (archive != null) archive.flush();
         // Al salir de la app se suelta la estacion salvo en modo
         // «Mantener conectado». No si es el selector de ficheros o un
-        // dialogo del sistema, ni al girar la pantalla.
-        if (!externalActivity && !isChangingConfigurations()
-                && batteryMode != MODE_ALWAYS
+        // dialogo del sistema, ni al girar la pantalla. Y desde
+        // v4.19 tampoco con una descarga de histórico en curso:
+        // minimizar no la corta; el servicio en primer plano
+        // sostiene el proceso hasta que la cola termina y la
+        // desconexión automática de siempre sigue su curso.
+        if (HistoryDownloadLogic.downloadInProgress(
+                        queueActive, historyActive)
                 && (ble.isConnected() || ble.isWantConnected())) {
+            onLog("App en segundo plano: la descarga de histórico "
+                    + "sigue hasta terminar");
+            return;
+        }
+        if (HistoryDownloadLogic.disconnectOnStop(
+                externalActivity, isChangingConfigurations(),
+                batteryMode == MODE_ALWAYS,
+                ble.isConnected() || ble.isWantConnected(),
+                queueActive, historyActive)) {
             handler.removeCallbacks(autoDisconnect);
             handler.removeCallbacks(autoSyncStart);
             autoSyncActive = false;
@@ -6218,6 +6357,8 @@ public class MainActivity extends Activity implements BleManager.Listener {
         handler.removeCallbacks(hideEditorGreen);
         handler.removeCallbacks(historyRetry);
         handler.removeCallbacks(historyDrainEnd);
+        // v4.19: sin actividad no queda descarga que sostener.
+        stopDownloadService();
         super.onDestroy();
     }
 
@@ -7027,6 +7168,11 @@ public class MainActivity extends Activity implements BleManager.Listener {
             lastBatteryKnown[i] = (masks[0] & (1 << (i - 1))) != 0;
             lastBatteryLow[i] = (masks[1] & (1 << (i - 1))) != 0;
         }
+        // v4.18: bateria de la base, indice 0 (Interior).
+        lastBatteryKnown[0] =
+                (masks[0] & UiTextLogic.BATTERY_BASE_BIT) != 0;
+        lastBatteryLow[0] =
+                (masks[1] & UiTextLogic.BATTERY_BASE_BIT) != 0;
     }
 
     /** Guarda el estado recien recibido para la proxima apertura. */
@@ -7037,6 +7183,12 @@ public class MainActivity extends Activity implements BleManager.Listener {
             if (lastBatteryKnown[i]) known |= 1 << (i - 1);
             if (lastBatteryKnown[i] && lastBatteryLow[i]) {
                 low |= 1 << (i - 1);
+            }
+        }
+        if (lastBatteryKnown[0]) {
+            known |= UiTextLogic.BATTERY_BASE_BIT;
+            if (lastBatteryLow[0]) {
+                low |= UiTextLogic.BATTERY_BASE_BIT;
             }
         }
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
@@ -7154,6 +7306,8 @@ public class MainActivity extends Activity implements BleManager.Listener {
                 lastBatteryKnown[i] = true;
                 lastBatteryLow[i] = state.sensorBatteryLow(i);
             }
+            lastBatteryKnown[0] = true;
+            lastBatteryLow[0] = state.mainBatteryLow();
             persistBattery(archive.currentStation());
         }
         liveBox.removeAllViews();
@@ -7219,13 +7373,16 @@ public class MainActivity extends Activity implements BleManager.Listener {
             // conectar de nuevo. «?» solo si nunca se supo.
             // Bit 0 verde lleno; bit 1 rojo con aviso. La
             // estacion solo da bit de baja, no porcentaje.
-            boolean batteryKnown = i >= 1 && i <= 10
+            boolean batteryKnown = i >= 0 && i <= 10
                     && lastBatteryKnown[i];
-            if (i >= 1 && i <= 10 && registered) {
+            if (i >= 0 && i <= 10 && registered) {
                 IconView batt = new IconView(this,
                         IconView.BATTERY, 24);
                 batt.setBatteryState(UiTextLogic.batteryState(
                         batteryKnown, lastBatteryLow[i]));
+                batt.setContentDescription(i == 0
+                        ? "Batería de la base"
+                        : "Batería del sensor");
                 LinearLayout.LayoutParams blp =
                         new LinearLayout.LayoutParams(
                                 ViewGroup.LayoutParams.WRAP_CONTENT,

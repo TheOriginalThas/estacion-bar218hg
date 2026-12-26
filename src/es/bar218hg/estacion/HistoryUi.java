@@ -790,23 +790,41 @@ public class HistoryUi {
     }
 
     /**
-     * Texto rojo de la parte superior mientras baja el histórico:
-     * «● Bajando histórico de Exterior: quedan 84 de 168 (2 de 3)».
+     * Banda roja de descarga (v4.20, propuesta C elegida por el
+     * usuario): título centrado «● Bajando histórico · Exterior
+     * (2 de 3)», barra de progreso y detalle centrado en letra
+     * menor «quedan 92 de 168». Espacios inseparables dentro de
+     * cada unidad para que ningún salto las parta.
      */
-    public static String downloadBannerText(String channelName, int index,
-                                            int total, int receivedHours,
-                                            int phase) {
-        String pos = total > 1 ? " (" + index + " de " + total + ")" : "";
-        if (phase == PHASE_SAVING) {
-            return "● Guardando histórico de " + channelName + "…" + pos;
-        }
-        int remaining = downloadRemainingHours(receivedHours);
-        if (phase == PHASE_PRESSURE) {
-            return "● Bajando histórico de " + channelName
-                    + ": presión, quedan " + remaining + " de 168" + pos;
-        }
-        return "● Bajando histórico de " + channelName
-                + ": quedan " + remaining + " de 168" + pos;
+    public static String downloadBannerTitle(String channelName,
+                                             int index, int total,
+                                             int phase) {
+        String pos = total > 1
+                ? " (" + index + "\u00A0de\u00A0" + total + ")" : "";
+        return (phase == PHASE_SAVING
+                ? "● Guardando histórico · "
+                : "● Bajando histórico · ") + channelName + pos;
+    }
+
+    /** Detalle bajo la barra: lo que queda de la serie en curso. */
+    public static String downloadBannerDetail(int receivedHours,
+                                              int phase) {
+        String quedan = "quedan "
+                + downloadRemainingHours(receivedHours)
+                + "\u00A0de\u00A0168";
+        return phase == PHASE_PRESSURE
+                ? "presión: " + quedan : quedan;
+    }
+
+    /**
+     * Progreso de la barra en tanto por mil: horas recibidas de
+     * 168 de la serie en curso, coherente con el detalle
+     * «quedan X de 168» (presión incluida, va aparte).
+     */
+    public static int downloadProgressPermille(int receivedHours) {
+        int r = receivedHours < 0 ? 0
+                : (receivedHours > 168 ? 168 : receivedHours);
+        return r * 1000 / 168;
     }
 
     /** Entre canal y canal, drenando tramas tardías (v3.4). */
