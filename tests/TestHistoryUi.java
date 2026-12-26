@@ -465,24 +465,38 @@ public class TestHistoryUi {
                         && HistoryUi.downloadRemainingHours(999) == 0
                         && HistoryUi.downloadRemainingHours(-5) == 168,
                 "descarga: quedan 168 menos recibidas, acotado");
-        check(HistoryUi.downloadBannerText("Exterior", 2, 3, 84,
+        // v4.20 (propuesta C): título y detalle separados para
+        // la banda centrada con barra; unidades sin partir.
+        check(HistoryUi.downloadBannerTitle("Exterior", 2, 3,
                         HistoryUi.PHASE_RECEIVING)
-                        .equals("● Bajando histórico de Exterior: "
-                                + "quedan 84 de 168 (2 de 3)"),
-                "aviso rojo: canal, quedan y posicion en la cola");
-        check(HistoryUi.downloadBannerText("Interior", 1, 1, 0,
+                        .equals("● Bajando histórico · Exterior"
+                                + " (2\u00A0de\u00A03)")
+                        && HistoryUi.downloadBannerDetail(84,
+                                HistoryUi.PHASE_RECEIVING)
+                        .equals("quedan 84\u00A0de\u00A0168"),
+                "v4.20 banda: titulo y detalle de la serie");
+        check(HistoryUi.downloadBannerTitle("Interior", 1, 1,
                         HistoryUi.PHASE_ASKING)
-                        .equals("● Bajando histórico de Interior: "
-                                + "quedan 168 de 168"),
-                "aviso rojo: un solo canal, sin posicion");
-        check(HistoryUi.downloadBannerText("Interior", 1, 3, 100,
+                        .equals("● Bajando histórico · Interior")
+                        && HistoryUi.downloadBannerDetail(0,
+                                HistoryUi.PHASE_ASKING)
+                        .equals("quedan 168\u00A0de\u00A0168"),
+                "v4.20 banda: un solo canal, sin posicion");
+        check(HistoryUi.downloadBannerDetail(100,
                         HistoryUi.PHASE_PRESSURE)
-                        .contains("presión, quedan 68 de 168"),
-                "aviso rojo: fase de presion aparte");
-        check(HistoryUi.downloadBannerText("Dormitorio", 3, 3, 168,
+                        .equals("presión: quedan 68\u00A0de\u00A0168"),
+                "v4.20 banda: fase de presion aparte");
+        check(HistoryUi.downloadBannerTitle("Dormitorio", 3, 3,
                         HistoryUi.PHASE_SAVING)
-                        .equals("● Guardando histórico de Dormitorio… (3 de 3)"),
-                "aviso rojo: guardando al final del canal");
+                        .equals("● Guardando histórico · Dormitorio"
+                                + " (3\u00A0de\u00A03)"),
+                "v4.20 banda: guardando al final del canal");
+        check(HistoryUi.downloadProgressPermille(0) == 0
+                        && HistoryUi.downloadProgressPermille(84) == 500
+                        && HistoryUi.downloadProgressPermille(168) == 1000
+                        && HistoryUi.downloadProgressPermille(999) == 1000
+                        && HistoryUi.downloadProgressPermille(-5) == 0,
+                "v4.20 banda: barra = recibidas de 168, acotada");
         check(HistoryUi.downloadDrainText(1)
                         .equals("● Bajando histórico: queda 1 canal…")
                         && HistoryUi.downloadDrainText(2)
@@ -523,8 +537,8 @@ public class TestHistoryUi {
 
 
         // ---- Ajuste medido de estadísticas (v3.10) ----
-        // La v3.9 fiaba el ajuste al autoSize y en el móvil de
-        // el usuario «muestras» seguía suelto: con alto libre el texto
+        // La v3.9 fiaba el ajuste al autoSize y en el móvil del
+        // usuario «muestras» seguía suelto: con alto libre el texto
         // envuelve antes de encoger. Ahora se mide de verdad.
         // Medidor sintético conservador: 0,52 em por carácter.
         HistoryUi.TextMeasurer measurer =
@@ -555,7 +569,7 @@ public class TestHistoryUi {
                 "ajuste: formato corto sin muestras sueltas");
         check(fitPhone.textPx / 2f >= 10.5f
                         && fitPhone.textPx / 2f <= 13f,
-                "ajuste: letra legible en el móvil de referencia");
+                "ajuste: letra legible en el movil de referencia");
         // Pantalla ancha: formato completo a 13 sp.
         HistoryUi.StatsFit fitWide = HistoryUi.fitViewerStats(
                 block, 420f * 2f, 2f, 2f, measurer);
@@ -896,9 +910,22 @@ public class TestHistoryUi {
                 "v4.14 ultimo estado guardado se recupera tal cual");
         check(UiTextLogic.decodeBattery(null)[0] == 0
                     && UiTextLogic.decodeBattery("basura")[0] == 0
-                    && UiTextLogic.decodeBattery("1024:0")[0] == 0
+                    && UiTextLogic.decodeBattery("2048:0")[0] == 0
                     && UiTextLogic.decodeBattery("1:2")[0] == 0,
                 "v4.14 sin dato o corrupto: desconocida «?», no inventa");
+
+        // ---- v4.18 bateria de la base (Interior) ----
+        int[] base = UiTextLogic.decodeBattery(
+                UiTextLogic.encodeBattery(
+                        UiTextLogic.BATTERY_BASE_BIT | 1,
+                        UiTextLogic.BATTERY_BASE_BIT));
+        check((base[0] & UiTextLogic.BATTERY_BASE_BIT) != 0
+                    && UiTextLogic.batteryState(true, true)
+                        == UiTextLogic.BATTERY_LOW
+                    && (base[0] & 1) != 0 && (base[1] & 1) == 0,
+                "v4.18 base persistida sin pisar sensores");
+        check(UiTextLogic.decodeBattery("1023:2")[0] == 1023,
+                "v4.18 mascaras de versiones anteriores legibles");
 
         System.out.println("TestHistoryUi: " + checks
                 + " comprobaciones en verde");

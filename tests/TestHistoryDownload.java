@@ -461,6 +461,58 @@ public class TestHistoryDownload {
             csv48.delete();
         }
 
+
+        // ---- v4.19: minimizar no corta la descarga ----
+        // Simulación del flujo completo: arranca la cola (servicio
+        // en primer plano en marcha), se minimiza (no desconecta),
+        // la descarga sigue y termina (servicio parado), se vuelve
+        // a primer plano y al minimizar ya sin descarga sí suelta
+        // la estación como siempre. Cancelar también para el
+        // servicio. Sin descarga, minimizar desconecta (ahorro).
+        {
+            boolean queue = true, channel = true;
+            check(HistoryDownloadLogic.downloadServiceShouldRun(
+                            queue, channel),
+                    "v4.19 minimizar: servicio en marcha al descargar");
+            check(!HistoryDownloadLogic.disconnectOnStop(
+                            false, false, false, true, queue, channel),
+                    "v4.19 minimizar: con descarga no desconecta");
+            // Sigue en segundo plano canal a canal hasta terminar.
+            channel = false;
+            check(HistoryDownloadLogic.downloadServiceShouldRun(
+                            queue, channel)
+                            && !HistoryDownloadLogic.disconnectOnStop(
+                                    false, false, false, true,
+                                    queue, channel),
+                    "v4.19 minimizar: entre canales sigue bajando");
+            queue = false;
+            check(!HistoryDownloadLogic.downloadServiceShouldRun(
+                            queue, channel),
+                    "v4.19 minimizar: al terminar se para el servicio");
+            check(HistoryDownloadLogic.disconnectOnStop(
+                            false, false, false, true, queue, channel),
+                    "v4.19 minimizar: sin descarga suelta como siempre");
+            check(!HistoryDownloadLogic.downloadServiceShouldRun(
+                            false, false)
+                            && HistoryDownloadLogic.disconnectOnStop(
+                                    false, false, false, true,
+                                    false, false),
+                    "v4.19 minimizar: cancelar deja servicio parado");
+            check(!HistoryDownloadLogic.disconnectOnStop(
+                            true, false, false, true, false, false)
+                            && !HistoryDownloadLogic.disconnectOnStop(
+                                    false, true, false, true,
+                                    false, false)
+                            && !HistoryDownloadLogic.disconnectOnStop(
+                                    false, false, true, true,
+                                    false, false)
+                            && !HistoryDownloadLogic.disconnectOnStop(
+                                    false, false, false, false,
+                                    false, false),
+                    "v4.19 minimizar: selector/giro/mantener/sin "
+                            + "conexion no desconectan al salir");
+        }
+
         System.out.println("TestHistoryDownload OK");
     }
 }
